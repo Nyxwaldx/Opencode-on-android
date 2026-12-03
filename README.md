@@ -160,7 +160,7 @@ oc-help               # 随时查看快捷键
 - **targetSdk = 28**：Android 10+ 禁止 `execve()` 应用数据目录下的文件（W^X），targetSdk ≤ 28 才放行。这是 Termux 长期采用的路线。
 - **rootfs 预置**：`ripgrep`、CA 证书、`libstdc++`、`libgcc_s`（OpenCode 的 musl 二进制仍然依赖这两个 C++ 运行库，缺了会直接报 `libstdc++.so.6 not found`）。
 
-磁盘布局（`/data/data/io.ocandroid.container/files/`）：
+磁盘布局（`/data/data/com.Nyxwaldx.opencode/files/`）：
 
 ```
 bin/       proot, proot-loader, libtalloc.so.2,

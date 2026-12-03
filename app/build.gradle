@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'io.ocandroid.container'
+    namespace 'com.Nyxwaldx.opencode'
     compileSdk 34
 
     defaultConfig {
-        applicationId "io.ocandroid.container"
+        applicationId "com.Nyxwaldx.opencode"
         minSdk 24
         // 28 on purpose: Android 10+ blocks execve() of files under the app's
         // data dir for targetSdk >= 29, and this app runs proot/wtermd from there.
