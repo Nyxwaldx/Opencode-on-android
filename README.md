@@ -2,7 +2,7 @@
 
 把 **CLI 版 OpenCode** 装进一个自带 Linux 环境的安卓 App。免 root、离线可用，支持**多标签页并行任务**，并把 OpenCode 依赖的 `Ctrl+X` leader 组合键做成屏幕上的**一键快捷键**——手机软键盘打不出来的组合，点一下就行。
 
-- 交付物：`OpenCodeContainer-1.2.apk`（131 MB，已签名，versionCode 3，可直接安装）
+- 交付物：`OpenCodeContainer-1.3.apk`（131 MB，已签名，versionCode 4，可直接安装）
 - 源码：本目录（Android Studio 工程 + 无 Gradle 的命令行构建脚本）
 - 容器内 OpenCode 版本：**2.4.4**（arm64 musl 单文件，已内置，无需联网安装）
 
@@ -33,7 +33,7 @@ OpenCode 是 TUI 程序，日常操作大量依赖组合键：
 
 **要求**：Android 7.0+（minSdk 24），**arm64** 设备，约 400 MB 可用空间。
 
-1. 安装 `OpenCodeContainer-1.2.apk`（需允许"未知来源"）。
+1. 安装 `OpenCodeContainer-1.3.apk`（需允许"未知来源"）。
 2. 首次启动会自动解压运行时：Alpine rootfs（6 MB）+ OpenCode 引擎（245 MB）。进度显示在屏幕上，一般 1–2 分钟，**只需一次**。
 3. 进入终端后：
 
@@ -185,12 +185,14 @@ tmp/s1/    每个标签一份：proot/ = PROOT_TMP_DIR，guest/ = 绑定到 /tmp
 export ANDROID_SDK_ROOT=/path/to/android-sdk   # 需 build-tools;34.0.0 + platforms;android-34
 bash tools/fetch_engine.sh 2.4.4               # 从 GitHub Releases 下载引擎（约 123 MB）
 bash tools/build_apk.sh
-# 产物：./OpenCodeContainer-1.2.apk
+# 产物：./OpenCodeContainer-1.3.apk
 ```
 
 > 源码压缩包里**不含** 123 MB 的 `opencode.gz`（超资料库上传上限，也没必要重复存）。首次构建前跑一次 `fetch_engine.sh` 即可；换版本就传版本号。
 
 脚本流程：`aapt2 compile` → `aapt2 link`（打包 assets）→ `javac` → `d8` → 塞入 `classes.dex` → `zipalign` → `apksigner`。
+
+> 签名密钥默认在 `keystore/oc-release.jks`（已列入 `.gitignore`）。**请务必备份**：一旦丢失，新版本只能用新密钥签名，已安装的旧版本将无法覆盖升级，必须卸载重装。
 
 ### 升级容器内的 OpenCode
 
@@ -222,7 +224,7 @@ oc-update            # 查询 GitHub Releases，比较版本，下载并替换
 | 首次启动 | 需解压 245 MB，约 1–2 分钟；此后秒开 |
 | targetSdk 28 | 部分新系统会提示"为旧版 Android 构建"，属预期 |
 | proot 兼容性 | 少数 Android 14/15 机型对 ptrace 有额外限制，若无法启动请用"诊断信息"排查 |
-| 卷屏 | TUI 全屏时用 `PgUp`/`PgDn` 按钮，触摸滚动只在普通缓冲区生效 |
+| 卷屏 | 全屏 TUI 里想回看历史，直接单指上下滑动即可（已在 1.3 修复：纵滑自动转成滚轮事件）；也可用 `PgUp`/`PgDn` 按钮 |
 | 多标签 | 最多 6 个；每个标签一个 proot 进程，跑 opencode 时约多占 100–200 MB |
 | 并发 opencode | 多个标签同时跑 opencode 时共用同一份会话数据库（WAL 模式）。已实测可同时启动，但同一会话内不要双开修改 |
 | 升级 | 需联网；升级时容器会先停止，正在运行的任务会中断 |

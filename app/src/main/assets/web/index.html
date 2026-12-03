@@ -239,10 +239,121 @@
     new ResizeObserver(scheduleFit).observe(host);
   }
 
-  host.addEventListener('touchstart', function () {
+  // ---- 全屏 TUI 下的滑动手势 ----
+  // OpenCode 的界面跑在 xterm 的 "alternate" 缓冲区里，这个缓冲区没有
+  // scrollback，xterm 自己的拖动滚动完全不生效。所以这里把竖向滑动换算成
+  // 滚轮 / 翻页按键，直接喂给前台应用：
+  //   应用开启了鼠标上报 -> 发 SGR 滚轮序列（真正的滚轮事件）
+  //   没开鼠标上报     -> 发 PgUp / PgDn
+  var drag = null;
+  var glideSeq = 0;      // 每次触摸递增，用来打断上一次的惯性
+  var WHEEL_STEP = 16;   // 鼠标模式下每 16px 一格
+  var PAGE_STEP = 44;    // 翻页模式下每 44px 一次，避免翻太快
+
+  function wheelOnce(s, x, y, up) {
+    var mode = (s.term.modes && s.term.modes.mouseTrackingMode) || 'none';
+    if (mode === 'none') {
+      s.term.input(up ? '\u001b[5~' : '\u001b[6~');
+      return PAGE_STEP;
+    }
+    var el = s.term.element;
+    if (!el) return WHEEL_STEP;
+    var r = el.getBoundingClientRect();
+    var cw = r.width / s.term.cols;
+    var ch = r.height / s.term.rows;
+    var col = Math.floor((x - r.left) / cw) + 1;
+    var row = Math.floor((y - r.top) / ch) + 1;
+    if (col < 1) col = 1; else if (col > s.term.cols) col = s.term.cols;
+    if (row < 1) row = 1; else if (row > s.term.rows) row = s.term.rows;
+    s.term.input('\u001b[<' + (up ? 64 : 65) + ';' + col + ';' + row + 'M');
+    return WHEEL_STEP;
+  }
+
+  // 把累积位移按步长切成若干次滚动
+  function flushDrag(s, x, y) {
+    var guard = 0;
+    while (Math.abs(drag.acc) >= drag.step && guard++ < 4) {
+      var up = drag.acc > 0;
+      drag.acc += up ? -drag.step : drag.step;
+      drag.step = wheelOnce(s, x, y, up);
+    }
+  }
+
+  function altBuffer(s) {
+    return s && s.term.buffer && s.term.buffer.active.type === 'alternate';
+  }
+
+  // capture 阶段监听，抢在 xterm 自己的选择逻辑之前
+  host.addEventListener('touchstart', function (e) {
+    drag = null;
+    glideSeq++;                     // 手指一落下就掐掉上一次的惯性
     var s = tabs[activeId];
-    if (s) s.term.focus();
-  }, { passive: true });
+    if (!s) return;
+    s.term.focus();
+    if (e.touches.length !== 1 || !altBuffer(s)) return;
+    var t = e.touches[0];
+    drag = {
+      sx: t.clientX, sy: t.clientY,   // 起点，用于判定滑动方向
+      lastY: t.clientY, lastT: Date.now(),
+      acc: 0, step: WHEEL_STEP,
+      locked: false, v: 0
+    };
+  }, { passive: true, capture: true });
+
+  host.addEventListener('touchmove', function (e) {
+    if (!drag || e.touches.length !== 1) return;
+    var s = tabs[activeId];
+    if (!s) { drag = null; return; }
+    var t = e.touches[0];
+    if (!drag.locked) {
+      var ax = Math.abs(t.clientX - drag.sx);
+      var ay = Math.abs(t.clientY - drag.sy);
+      if (ax < 8 && ay < 8) return;              // 还没动够，先不判定
+      if (ax > ay) { drag = null; return; }      // 横向滑动交给 xterm（选择文本用）
+      drag.locked = true;
+      drag.step = ((s.term.modes && s.term.modes.mouseTrackingMode) || 'none') === 'none'
+        ? PAGE_STEP : WHEEL_STEP;
+    }
+    e.preventDefault();                           // 不要触发 WebView 自身的回弹/下拉
+    var now = Date.now();
+    var dy = t.clientY - drag.lastY;
+    var dt = Math.max(now - drag.lastT, 1);
+    drag.v = dy / dt;                             // px/ms，留给惯性
+    drag.lastY = t.clientY;
+    drag.lastT = now;
+    drag.acc += dy;
+    flushDrag(s, t.clientX, t.clientY);
+  }, { passive: false, capture: true });
+
+  host.addEventListener('touchend', function (e) {
+    if (!drag) return;
+    var s = tabs[activeId];
+    var v = drag.v;
+    var x = e.changedTouches && e.changedTouches[0] ? e.changedTouches[0].clientX : 0;
+    var y = e.changedTouches && e.changedTouches[0] ? e.changedTouches[0].clientY : 0;
+    var step = drag.step;
+    drag = null;
+    if (!s || Math.abs(v) < 0.18) return;         // 轻点/慢停，不加惯性
+
+    // 惯性：按松手时的速度继续滚，逐帧衰减
+    var acc = 0;
+    var mySeq = ++glideSeq;
+    (function glide() {
+      if (mySeq !== glideSeq || tabs[activeId] !== s) return;   // 被打断或切了标签
+      v *= 0.92;
+      if (Math.abs(v) < 0.04) return;
+      acc += v * 16;
+      var guard = 0;
+      while (Math.abs(acc) >= step && guard++ < 3) {
+        var up = acc > 0;
+        acc += up ? -step : step;
+        step = wheelOnce(s, x, y, up);
+      }
+      requestAnimationFrame(glide);
+    })();
+  }, { passive: true, capture: true });
+
+  host.addEventListener('touchcancel', function () { drag = null; }, { passive: true });
 
   host.addEventListener('click', function () {
     var s = tabs[activeId];
