@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>OpenCode</title>
+<link rel="stylesheet" href="xterm.css">
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: #0B0E14; overflow: hidden;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-user-select: none; user-select: none;
+  }
+  #term {
+    position: absolute; inset: 0;
+  }
+  .pane {
+    position: absolute;
+    top: 6px; left: 7px; right: 2px; bottom: 2px;
+    display: none;
+  }
+  .pane.on { display: block; }
+  .xterm .xterm-viewport::-webkit-scrollbar { width: 3px; }
+  .xterm .xterm-viewport::-webkit-scrollbar-thumb { background: #2A3441; border-radius: 2px; }
+</style>
+</head>
+<body>
+<div id="term"></div>
+<script src="xterm.js"></script>
+<script src="addon-fit.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var THEME = {
+    background: '#0B0E14',
+    foreground: '#C9D1D9',
+    cursor: '#58A6FF',
+    cursorAccent: '#0B0E14',
+    selectionBackground: '#264F78',
+    black: '#0B0E14',
+    red: '#FF7B72',
+    green: '#7EE787',
+    yellow: '#D29922',
+    blue: '#58A6FF',
+    magenta: '#BC8CFF',
+    cyan: '#39C5CF',
+    white: '#B1BAC4',
+    brightBlack: '#6E7681',
+    brightRed: '#FFA198',
+    brightGreen: '#56D364',
+    brightYellow: '#E3B341',
+    brightBlue: '#79C0FF',
+    brightMagenta: '#D2A8FF',
+    brightCyan: '#56D4DD',
+    brightWhite: '#F0F6FC'
+  };
+
+  function b64enc(str) {
+    var bytes = new TextEncoder().encode(str);
+    var bin = '', chunk = 0x8000;
+    for (var i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function b64dec(s) {
+    var bin = atob(s);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  var host = document.getElementById('term');
+  var tabs = {};          // id -> {term, fit, el}
+  var order = [];         // creation order, for fallback activation
+  var activeId = 0;
+  var fontSize = 13;
+  var lastSize = {};   // id -> "cols x rows" already reported to the pty
+
+  function makeTerm(id, el) {
+    var t = new Terminal({
+      allowProposedApi: true,
+      cursorBlink: true,
+      cursorStyle: 'bar',
+      fontFamily: '"JetBrains Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace',
+      fontSize: fontSize,
+      lineHeight: 1.2,
+      scrollback: 8000,
+      macOptionIsMeta: true,
+      rightClickSelectsWord: true,
+      theme: THEME
+    });
+
+    var f = new FitAddon.FitAddon();
+    t.loadAddon(f);
+    t.open(el);
+
+    t.onData(function (d) {
+      if (window.Native) Native.send(id, b64enc(d));
+    });
+
+    t.onTitleChange(function (x) {
+      if (window.Native && x) Native.title(id, x);
+    });
+
+    // Physical keyboard: Alt+1..9 fires a macro, Ctrl+Shift+C/V copy-paste.
+    t.attachCustomKeyEventHandler(function (ev) {
+      if (ev.type !== 'keydown') return true;
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey && /^[1-9]$/.test(ev.key)) {
+        if (window.Native) Native.macro(parseInt(ev.key, 10) - 1);
+        return false;
+      }
+      if (ev.ctrlKey && ev.shiftKey && (ev.key === 'C' || ev.key === 'c')) {
+        var sel = t.getSelection();
+        if (sel && window.Native) Native.setClipboard(sel);
+        return false;
+      }
+      if (ev.ctrlKey && ev.shiftKey && (ev.key === 'V' || ev.key === 'v')) {
+        if (window.Native) Native.paste();
+        return false;
+      }
+      return true;
+    });
+
+    return { term: t, fit: f, el: el };
+  }
+
+  function fitOne(id) {
+    var s = tabs[id];
+    if (!s) return;
+    try {
+      s.fit.fit();
+      if (window.Native && id === activeId) {
+        var key = s.term.cols + 'x' + s.term.rows;
+        if (lastSize[id] !== key) {
+          lastSize[id] = key;
+          Native.resize(id, s.term.cols, s.term.rows);
+        }
+      }
+    } catch (e) { }
+  }
+
+  var fitTimer = null;
+  function scheduleFit() {
+    clearTimeout(fitTimer);
+    fitTimer = setTimeout(function () { fitOne(activeId); }, 60);
+  }
+
+  window.OC = {
+    newTab: function (id, cols, rows) {
+      var el = document.createElement('div');
+      // Created visible: xterm measures the cell size on open(), and a
+      // display:none host would give it a 0x0 canvas.
+      el.className = 'pane on';
+      host.appendChild(el);
+      var s = makeTerm(id, el);
+      tabs[id] = s;
+      order.push(id);
+      OC.activate(id);
+      // First fit needs a laid-out element.
+      setTimeout(function () { fitOne(id); }, 40);
+      return true;
+    },
+
+    activate: function (id) {
+      if (!tabs[id]) return;
+      activeId = id;
+      for (var k in tabs) {
+        tabs[k].el.className = (Number(k) === id) ? 'pane on' : 'pane';
+      }
+      setTimeout(function () {
+        fitOne(id);
+        tabs[id].term.focus();
+      }, 20);
+      // WebView sometimes finishes layout a frame later; fit again.
+      setTimeout(function () { fitOne(id); }, 160);
+    },
+
+    closeTab: function (id) {
+      var s = tabs[id];
+      if (!s) return;
+      try { s.term.dispose(); } catch (e) { }
+      if (s.el.parentNode) s.el.parentNode.removeChild(s.el);
+      delete tabs[id];
+      order = order.filter(function (x) { return x !== id; });
+      if (activeId === id && order.length) OC.activate(order[order.length - 1]);
+    },
+
+    write: function (id, b64) {
+      var s = tabs[id];
+      if (s) s.term.write(b64dec(b64));
+    },
+
+    focus: function () {
+      var s = tabs[activeId];
+      if (s) s.term.focus();
+    },
+
+    fit: function () { fitOne(activeId); },
+
+    clear: function () {
+      var s = tabs[activeId];
+      if (s) s.term.clear();
+    },
+
+    setFont: function (n) {
+      fontSize = n;
+      for (var k in tabs) {
+        tabs[k].term.options.fontSize = n;
+      }
+      fitOne(activeId);
+    },
+
+    getSelection: function () {
+      var s = tabs[activeId];
+      return s ? s.term.getSelection() : '';
+    },
+
+    selectAll: function () {
+      var s = tabs[activeId];
+      if (s) s.term.selectAll();
+    },
+
+    scrollTop: function () {
+      var s = tabs[activeId];
+      if (s) s.term.scrollToTop();
+    },
+
+    scrollBottom: function () {
+      var s = tabs[activeId];
+      if (s) s.term.scrollToBottom();
+    }
+  };
+
+  if (window.ResizeObserver) {
+    new ResizeObserver(scheduleFit).observe(host);
+  }
+
+  host.addEventListener('touchstart', function () {
+    var s = tabs[activeId];
+    if (s) s.term.focus();
+  }, { passive: true });
+
+  host.addEventListener('click', function () {
+    var s = tabs[activeId];
+    if (s) s.term.focus();
+  });
+
+  if (typeof ResizeObserver === 'undefined') {
+    setInterval(scheduleFit, 1200);
+  }
+
+  window.addEventListener('orientationchange', function () {
+    setTimeout(function () { fitOne(activeId); }, 260);
+  });
+
+  setTimeout(function () {
+    if (window.Native) Native.ready();
+  }, 100);
+})();
+</script>
+</body>
+</html>

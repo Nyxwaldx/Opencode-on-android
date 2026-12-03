@@ -1,0 +1,457 @@
+package io.ocandroid.container;
+
+import android.content.Context;
+import android.content.res.AssetManager;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.util.Base64;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.GZIPInputStream;
+
+/**
+ * Owns the on-disk container layout and the wtermd child process.
+ *
+ * <pre>
+ * files/
+ *   bin/     proot, loader, libtalloc, libandroid-shmem, wtermd, opencode
+ *   rootfs/  Alpine minirootfs
+ *   home/    bind-mounted on /root (persistent, shared by all tabs)
+ *   share/   bind-mounted on /sdcard (shared by all tabs)
+ *   tmp/<id>/proot   PROOT_TMP_DIR, one per tab
+ *   tmp/<id>/guest   bind-mounted on /tmp, one per tab
+ * </pre>
+ */
+public final class Container {
+
+    private static final String TAG = "OCContainer";
+
+    public interface Listener {
+        void onStatus(String text, int percent);
+
+        void onOutput(byte[] data);
+
+        void onExit(int code);
+
+        void onLog(String msg);
+    }
+
+    private final Context app;
+    private final File files;
+    private final File bin;
+    private final File rootfs;
+    private final File home;
+    private final File share;
+    private final File tmpRoot;
+    private final File tmp;
+    private final File guestTmp;
+
+    private Process proc;
+    private OutputStream stdin;
+    private Thread reader;
+    private Thread errReader;
+    private volatile boolean running;
+
+    public Container(Context ctx, String tabId) {
+        this.app = ctx.getApplicationContext();
+        this.files = app.getFilesDir();
+        this.bin = new File(files, "bin");
+        this.rootfs = new File(files, "rootfs");
+        this.home = new File(files, "home");
+        this.share = new File(files, "share");
+        this.tmpRoot = new File(files, "tmp/" + tabId);
+        this.tmp = new File(tmpRoot, "proot");
+        this.guestTmp = new File(tmpRoot, "guest");
+    }
+
+    /** Removes this tab's private temp dirs (call after {@link #stop()}). */
+    public void cleanup() {
+        deleteTree(tmpRoot);
+    }
+
+    public File homeDir() {
+        return home;
+    }
+
+    /** Files dropped from a PC over the LAN; bind-mounted at /sdcard. */
+    public File shareDir() {
+        return share;
+    }
+
+    public boolean isPrepared() {
+        return new File(rootfs, ".oc_installed").exists() && new File(bin, "opencode").exists();
+    }
+
+    // ---------------------------------------------------------------- install
+
+    /** Idempotent first-run unpack; safe to call on every launch. */
+    public void prepare(Listener l) throws IOException {
+        // The engine alone expands to 245 MB; leave headroom for the rootfs and
+        // session data so we fail with a readable message instead of ENOSPC.
+        long free = app.getFilesDir().getUsableSpace();
+        if (free > 0 && free < (320L << 20)) {
+            throw new IOException("存储空间不足：需要约 320 MB 可用空间，当前仅 "
+                    + (free >> 20) + " MB");
+        }
+        bin.mkdirs();
+        home.mkdirs();
+        share.mkdirs();
+        tmp.mkdirs();
+        guestTmp.mkdirs();
+
+        String[] bins = {"proot", "proot-loader", "libtalloc.so.2", "libandroid-shmem.so", "wtermd"};
+        for (int i = 0; i < bins.length; i++) {
+            File out = new File(bin, bins[i]);
+            copyAsset("bin/" + bins[i], out, -1);
+            out.setExecutable(true, false);
+            out.setReadable(true, false);
+            l.onStatus("解压运行时组件 " + (i + 1) + "/" + bins.length, 2 + i * 2);
+        }
+
+        if (!new File(rootfs, ".oc_installed").exists()) {
+            deleteTree(rootfs);
+            rootfs.mkdirs();
+            l.onStatus("展开 Alpine rootfs…", 14);
+            long[] last = {0};
+            try (InputStream in = app.getAssets().open("rootfs.tar.gz")) {
+                TarGz.extractAsset(in, rootfs, done -> {
+                    if (done - last[0] > (2L << 20)) {
+                        last[0] = done;
+                        l.onStatus("展开 Alpine rootfs… " + (done >> 20) + " MB", 14);
+                    }
+                });
+            }
+            writeText(new File(rootfs, ".oc_installed"), "1");
+        }
+
+        File opencode = new File(bin, "opencode");
+        if (!opencode.exists() || opencode.length() < 50L * 1024 * 1024) {
+            l.onStatus("解压 OpenCode 引擎…", 25);
+            File part = new File(bin, "opencode.part");
+            AssetManager am = app.getAssets();
+            try (InputStream raw = am.open("opencode.gz");
+                 GZIPInputStream in = new GZIPInputStream(raw, 1 << 16);
+                 FileOutputStream out = new FileOutputStream(part)) {
+                byte[] buf = new byte[1 << 16];
+                long done = 0, last = 0;
+                int r;
+                while ((r = in.read(buf)) > 0) {
+                    out.write(buf, 0, r);
+                    done += r;
+                    if (done - last > (8L << 20)) {
+                        last = done;
+                        int pct = 25 + (int) (done * 45 / (245L << 20));
+                        l.onStatus("解压 OpenCode 引擎… " + (done >> 20) + " MB", Math.min(pct, 70));
+                    }
+                }
+                out.getFD().sync();
+            }
+            if (opencode.exists()) //noinspection ResultOfMethodCallIgnored
+                opencode.delete();
+            if (!part.renameTo(opencode)) {
+                throw new IOException("cannot install opencode");
+            }
+            opencode.setExecutable(true, false);
+        }
+
+        l.onStatus("配置网络…", 72);
+        writeResolvConf();
+
+        l.onStatus("就绪", 100);
+        l.onLog("selftest " + selfTest());
+    }
+
+    /** Quick capability probe shown in the diagnostics dialog. */
+    public String selfTest() {
+        StringBuilder sb = new StringBuilder();
+        File p = new File(bin, "proot");
+        sb.append("proot=").append(p.exists() ? (p.length() + "B exec=" + p.canExecute()) : "MISSING");
+        try {
+            ProcessBuilder pb = new ProcessBuilder(p.getAbsolutePath(), "--version");
+            pb.redirectErrorStream(true);
+            pb.environment().put("LD_LIBRARY_PATH", bin.getAbsolutePath());
+            Process proc = pb.start();
+            BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()));
+            String line = br.readLine();
+            boolean done = proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
+            sb.append(" | ").append(line == null ? "(no output)" : line.trim());
+            sb.append(done ? (" rc=" + proc.exitValue()) : " TIMEOUT");
+        } catch (Exception e) {
+            sb.append(" | exec FAILED: ").append(e.getClass().getSimpleName() + " " + e.getMessage());
+        }
+        sb.append(" | wtermd exec=").append(new File(bin, "wtermd").canExecute());
+        sb.append(" | rootfs/sh=").append(new File(rootfs, "bin/sh").exists());
+        sb.append(" | opencode=").append(new File(bin, "opencode").length() >> 20).append("MB");
+        return sb.toString();
+    }
+
+    private void writeResolvConf() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                LinkProperties lp = cm.getLinkProperties(cm.getActiveNetwork());
+                if (lp != null) {
+                    for (InetAddress a : lp.getDnsServers()) {
+                        String h = a.getHostAddress();
+                        if (h != null && !h.contains(":")) {
+                            sb.append("nameserver ").append(h).append('\n');
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "dns lookup failed", e);
+        }
+        if (sb.length() == 0) {
+            sb.append("nameserver 223.5.5.5\nnameserver 1.1.1.1\n");
+        }
+        try {
+            writeText(new File(rootfs, "etc/resolv.conf"), sb.toString());
+        } catch (IOException e) {
+            Log.w(TAG, "resolv.conf write failed", e);
+        }
+    }
+
+    // ------------------------------------------------------------------ start
+
+    public void start(int cols, int rows, Listener l) throws IOException {
+        stop();
+        List<String> cmd = new ArrayList<>();
+        cmd.add(new File(bin, "wtermd").getAbsolutePath());
+        cmd.add("-root"); cmd.add(rootfs.getAbsolutePath());
+        cmd.add("-proot"); cmd.add(new File(bin, "proot").getAbsolutePath());
+        cmd.add("-loader"); cmd.add(new File(bin, "proot-loader").getAbsolutePath());
+        cmd.add("-libdir"); cmd.add(bin.getAbsolutePath());
+        cmd.add("-tmpdir"); cmd.add(tmp.getAbsolutePath());
+        cmd.add("-sdcard"); cmd.add(share.getAbsolutePath());
+        // Per-tab /tmp keeps the bun runtime cache and temp files of concurrent
+        // tabs from clobbering each other. The bin dir stays shared so
+        // `oc-update` rewrites the real, persistent binary.
+        tmp.mkdirs();
+        guestTmp.mkdirs();
+        cmd.add("-bind"); cmd.add(bin.getAbsolutePath() + ":/opt/oc/bin;"
+                + guestTmp.getAbsolutePath() + ":/tmp");
+        cmd.add("-workdir"); cmd.add("/root");
+        cmd.add("-shell"); cmd.add("/bin/sh");
+        cmd.add("-cols"); cmd.add(String.valueOf(cols));
+        cmd.add("-rows"); cmd.add(String.valueOf(rows));
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(bin);
+        pb.redirectErrorStream(false);
+        Map<String, String> env = pb.environment();
+        env.put("LD_LIBRARY_PATH", bin.getAbsolutePath());
+        env.put("HOME", home.getAbsolutePath());
+        env.put("TMPDIR", tmp.getAbsolutePath());
+
+        proc = pb.start();
+        stdin = proc.getOutputStream();
+        running = true;
+
+        reader = new Thread(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"), 1 << 16)) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    dispatch(line, l);
+                }
+            } catch (IOException e) {
+                if (running) l.onLog("stdout closed: " + e.getMessage());
+            }
+        }, "oc-stdout");
+        reader.setDaemon(true);
+        reader.start();
+
+        errReader = new Thread(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getErrorStream(), "UTF-8"))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    Log.w(TAG, "stderr: " + line);
+                }
+            } catch (IOException ignored) {
+            }
+        }, "oc-stderr");
+        errReader.setDaemon(true);
+        errReader.start();
+    }
+
+    private void dispatch(String line, Listener l) {
+        String t = field(line, "t");
+        if (t == null) return;
+        switch (t) {
+            case "out": {
+                String d = field(line, "d");
+                if (d != null && !d.isEmpty()) {
+                    try {
+                        l.onOutput(Base64.decode(d, Base64.NO_WRAP));
+                    } catch (IllegalArgumentException e) {
+                        l.onLog("bad base64 from pty");
+                    }
+                }
+                break;
+            }
+            case "exit":
+                l.onExit(parseInt(field(line, "code")));
+                break;
+            case "err":
+                l.onLog("runtime: " + field(line, "msg"));
+                break;
+            default:
+                break;
+        }
+    }
+
+    private static int parseInt(String s) {
+        try {
+            return s == null ? 0 : Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private static String field(String json, String key) {
+        String needle = "\"" + key + "\":\"";
+        int i = json.indexOf(needle);
+        if (i >= 0) {
+            int start = i + needle.length();
+            int end = start;
+            StringBuilder sb = new StringBuilder();
+            while (end < json.length() && json.charAt(end) != '"') {
+                char c = json.charAt(end);
+                if (c == '\\' && end + 1 < json.length()) {
+                    char n = json.charAt(end + 1);
+                    switch (n) {
+                        case 'n': sb.append('\n'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'r': sb.append('\r'); break;
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        default: sb.append(n);
+                    }
+                    end += 2;
+                    continue;
+                }
+                sb.append(c);
+                end++;
+            }
+            return sb.toString();
+        }
+        // numeric fields are emitted unquoted
+        needle = "\"" + key + "\":";
+        i = json.indexOf(needle);
+        if (i >= 0) {
+            int start = i + needle.length();
+            int end = start;
+            while (end < json.length() && "-0123456789".indexOf(json.charAt(end)) >= 0) end++;
+            return json.substring(start, end);
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------ io
+
+    public void send(byte[] data) {
+        if (data == null || data.length == 0) return;
+        String b64 = Base64.encodeToString(data, Base64.NO_WRAP);
+        writeLine("{\"t\":\"in\",\"d\":\"" + b64 + "\"}");
+    }
+
+    public void sendText(String s) {
+        if (s != null && !s.isEmpty()) send(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    public void resize(int cols, int rows) {
+        if (cols <= 0 || rows <= 0) return;
+        writeLine("{\"t\":\"resize\",\"c\":" + cols + ",\"r\":" + rows + "}");
+    }
+
+    private void writeLine(String s) {
+        OutputStream out = stdin;
+        if (out == null) return;
+        try {
+            synchronized (this) {
+                out.write(s.getBytes("UTF-8"));
+                out.write('\n');
+                out.flush();
+            }
+        } catch (IOException e) {
+            running = false;
+        }
+    }
+
+    public boolean isRunning() {
+        return running && proc != null && proc.isAlive();
+    }
+
+    public void stop() {
+        running = false;
+        try {
+            if (stdin != null) {
+                stdin.write("{\"t\":\"kill\"}\n".getBytes("UTF-8"));
+                stdin.flush();
+            }
+        } catch (IOException ignored) {
+        }
+        Process p = proc;
+        if (p != null) {
+            try {
+                if (!p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    p.destroyForcibly();
+                }
+            } catch (InterruptedException ignored) {
+                p.destroyForcibly();
+            }
+            proc = null;
+        }
+        stdin = null;
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private void copyAsset(String name, File out, int expectSize) throws IOException {
+        try (InputStream in = app.getAssets().open(name);
+             FileOutputStream fos = new FileOutputStream(out)) {
+            byte[] buf = new byte[1 << 16];
+            int r;
+            while ((r = in.read(buf)) > 0) fos.write(buf, 0, r);
+        }
+    }
+
+    private static void writeText(File f, String s) throws IOException {
+        File p = f.getParentFile();
+        if (p != null) p.mkdirs();
+        try (FileOutputStream fos = new FileOutputStream(f)) {
+            fos.write(s.getBytes("UTF-8"));
+        }
+    }
+
+    public static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) {
+            for (File k : kids) deleteTree(k);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+
+    /** Full reset: wipes rootfs and home, keeps the app itself. */
+    public void factoryReset(Listener l) throws IOException {
+        stop();
+        deleteTree(rootfs);
+        deleteTree(home);
+        deleteTree(new File(bin, "opencode"));
+        prepare(l);
+    }
+}

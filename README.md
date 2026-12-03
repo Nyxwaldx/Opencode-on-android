@@ -1,0 +1,244 @@
+# OpenCode 安卓容器
+
+把 **CLI 版 OpenCode** 装进一个自带 Linux 环境的安卓 App。免 root、离线可用，支持**多标签页并行任务**，并把 OpenCode 依赖的 `Ctrl+X` leader 组合键做成屏幕上的**一键快捷键**——手机软键盘打不出来的组合，点一下就行。
+
+- 交付物：`OpenCodeContainer-1.2.apk`（131 MB，已签名，versionCode 3，可直接安装）
+- 源码：本目录（Android Studio 工程 + 无 Gradle 的命令行构建脚本）
+- 容器内 OpenCode 版本：**2.4.4**（arm64 musl 单文件，已内置，无需联网安装）
+
+> **关于 2.x 的发布渠道**：OpenCode 2.x 不再发布到 npm（`opencode-ai` 停在 1.19.6），改为在 **GitHub Releases**（`anomalyco/opencode`）直接分发二进制。2.2.0 起为 2.x 系列，当前最新 **2.4.4**。本 App 内置 2.4.4，并按 GitHub Releases 做升级通道。
+
+---
+
+## 一、为什么是"容器 + 快捷键"
+
+OpenCode 是 TUI 程序，日常操作大量依赖组合键：
+
+| 动作 | 原生按键 | 手机软键盘 |
+|---|---|---|
+| 新会话 | `Ctrl+X` 然后 `N` | ✗ 打不出来 |
+| 模型列表 | `Ctrl+X` 然后 `M` | ✗ |
+| 切换 Agent | `Shift+Tab` | ✗ |
+| 输入框内换行 | `Ctrl+J` | ✗ |
+| 中断回答 | `Esc` | 通常没有独立键 |
+
+所以这个 App 做了两件事：
+
+1. **容器**：内置 Alpine rootfs + 静态 proot，App 私有目录里跑真正的 `sh`、`git`、`rg`、`opencode`，不碰系统、不需要 root。
+2. **快捷键层**：终端下方常驻两条键条，把 leader 组合压成一个按钮；`Ctrl`/`Alt` 点开是组合键面板；宏内容长按可改。
+
+---
+
+## 二、安装与首次运行
+
+**要求**：Android 7.0+（minSdk 24），**arm64** 设备，约 400 MB 可用空间。
+
+1. 安装 `OpenCodeContainer-1.2.apk`（需允许"未知来源"）。
+2. 首次启动会自动解压运行时：Alpine rootfs（6 MB）+ OpenCode 引擎（245 MB）。进度显示在屏幕上，一般 1–2 分钟，**只需一次**。
+3. 进入终端后：
+
+```sh
+oc-setup              # 可选：apk add git curl less tzdata
+opencode auth login   # 配置模型服务商与 API Key
+opencode              # 启动，或点键条上的 ▶ opencode
+oc-help               # 随时查看快捷键
+```
+
+项目文件放在 `/root`（即 App 私有目录，持久保存）。平板上的文件用顶部 `⇄` 按钮导入，落进容器内 `/sdcard/`（见 §3.4）。
+
+---
+
+## 三、快捷键
+
+### 3.1 屏幕键条（第二行：OpenCode 动作宏）
+
+| 按钮 | 实际发送 | 作用 |
+|---|---|---|
+| `▶ opencode` | `opencode\r` | 启动 CLI |
+| `⏎ 提交` | `\r` | 提交输入 |
+| `⇧Tab Agent` | `ESC [ Z` | 切换 Agent（build ⇄ plan） |
+| `^C 清空` | `0x03` | 清空输入框 / 中断 |
+| `^X n 新会话` | `0x18 n` | 新建会话 |
+| `^X m 模型` | `0x18 m` | 模型列表 |
+| `^X a Agent 列表` | `0x18 a` | Agent 列表 |
+| `^X l 会话列表` | `0x18 l` | 列出所有会话 |
+| `^X u 撤销` | `0x18 u` | 撤销上一轮 |
+| `^X c 压缩上下文` | `0x18 c` | compact 会话 |
+| `^X q 退出` | `0x18 q` | 退出 App |
+| `^P 命令面板` | `0x10` | 命令面板 |
+| `^O 最近会话` | `0x0f` | 最近会话 / 项目列表 |
+| `^B 后台运行` | `0x02` | 把阻塞任务转到后台 |
+| `^X t 终端` | `0x18 t` | 打开/关闭终端面板 |
+| `^X f 会话内搜索` | `0x18 f` | 在当前会话里查找 |
+| `^J 输入内换行` | `0x0a` | 多行输入 |
+| `@ 引用文件` | `@` | 触发文件补全 |
+| `^V 粘贴` | 读剪贴板 | 粘贴文本 |
+
+> 键位取自 OpenCode 2.x 官方 keybinds 文档（`leader` 仍为 `ctrl+x`）。上述 `^P`/`^X m`/`^X l`/`Shift+Tab` 已在 2.4.4 的 TUI 里实测触发对应面板。长按任意宏按钮可改标签与发送内容，支持 `\x18`、`\e`、`\r`、`\n` 转义；`＋` 可新增，菜单里可恢复默认。
+
+### 3.2 屏幕键条（第一行：终端基础键）
+
+`Esc` `Tab` `Ctrl` `Alt` `←` `↑` `↓` `→` `Home` `End` `PgUp` `PgDn` `/` `|` `-` `~` `\` `^C` `⏎` `中文输入`
+
+- **Ctrl / Alt**：弹出 6 列组合键面板，点 `^C` 就是 `0x03`，点 `^X` 就是 `0x18`。手机上没有的组合键由此补齐。
+- **中文输入**：弹出系统输入框，整段文字（含中文）一次性送入终端，绕过 WebView 输入法的兼容问题。
+
+### 3.3 外接物理键盘
+
+| 按键 | 行为 |
+|---|---|
+| `Alt+1` … `Alt+9` | 触发第 N 个宏按钮 |
+| `Ctrl+字母` | 直接透传为控制字符（`Ctrl+C` → `0x03`） |
+| `Ctrl+Shift+C` | 复制终端选区 |
+| `Ctrl+Shift+V` | 粘贴 |
+| 其余组合 | 交给 xterm，`Alt+键` 按 Meta 发送 `ESC+键` |
+
+---
+
+### 3.4 平板与容器之间传文件
+
+平板本机的文件（相册、下载、文档）直接送进容器，不需要数据线、不需要 Wi-Fi、不需要存储权限。
+
+| 操作 | 效果 |
+|---|---|
+| 点顶部 `⇄` | 打开系统文件选择器，可多选；选中后复制到容器内 `/sdcard/` |
+| 长按 `⇄` | 列出容器 `/sdcard/` 里的文件，选一个保存到平板 |
+
+- 走的是 Android 的存储访问框架（SAF），App 只拿到你选中那一个文件的读取授权，不会申请「访问所有文件」权限。
+- 导入完成会显示文件名与大小；同名文件自动改名为 `名字 (1).扩展名`，不会覆盖。
+- 容器内直接 `ls /sdcard`、`cat /sdcard/xxx`；在 opencode 里引用用绝对路径 `/sdcard/文件名`。
+- 反向：让 opencode 把结果写到 `/sdcard/`，再长按 `⇄` 导出到平板。
+
+### 3.5 多标签页
+
+顶部标题栏下面是一排标签，每个标签是**独立进程**：各自的 `wtermd → proot → sh`，互不干扰。
+
+| 操作 | 效果 |
+|---|---|
+| 点 `＋` | 新建标签页（最多 6 个） |
+| 点标签 | 切换，后台标签继续运行、继续收输出 |
+| 长按标签 | 重命名 / 关闭 / 新建 |
+| 菜单 ⋮ | 新建 / 重命名 / 关闭当前标签 |
+
+- **共享**：`/root`（代码、opencode 登录态、会话记录）和 `/sdcard`（平板传来的文件）所有标签共用，切过去就能接着干。
+- **隔离**：`/tmp` 每标签一份，bun 运行时缓存、临时文件不会互相踩。
+- **物理键盘**：`Ctrl+Tab` / `Ctrl+Shift+Tab` 左右切标签。
+- 每个标签可以单独退出、单独重启；某个标签里 `exit` 不影响其他标签。
+
+典型用法：标签 1 跑 `opencode` 做重构，标签 2 跑 `pnpm dev` 看日志，标签 3 用 `git` 提交。
+
+> 内存：每个标签是一个 proot + shell，跑 opencode 时约多占 100–200 MB。6 个标签在 8 GB 平板上没问题，4 GB 机型建议不超过 3 个。
+
+## 四、架构
+
+```
+┌───────────────────────────────────────────────────┐
+│ MainActivity (Java)                               │
+│  ├─ 标签栏 / 键条 / 宏面板                         │
+│  └─ WebView + xterm.js × N（各自独立 terminal）    │
+│         ▲ evaluateJavascript(id, …) │ JS Bridge    │
+│         └───────────────────────────┘              │
+│            │ 每标签一条 stdin/stdout (NDJSON)       │
+│    ┌───────┼────────┬─────────┐                    │
+│    ▼       ▼        ▼         ▼                    │
+│  wtermd  wtermd   wtermd   wtermd   （各分配 pty） │
+│    │       │        │         │                    │
+│    ▼       ▼        ▼         ▼                    │
+│  proot   proot    proot    proot                   │
+│    │       │        │         │                    │
+│    ▼       ▼        ▼         ▼                    │
+│  Alpine rootfs（共享）  /root、/sdcard 共享          │
+│  /tmp 每标签独立                                    │
+└───────────────────────────────────────────────────┘
+```
+
+设计要点：
+
+- **不用端口、不用 localhost**：wtermd 与 App 通过管道传 NDJSON（`{"t":"in","d":"base64"}` / `{"t":"out",...}`），避免 WebSocket、明文 HTTP 与端口冲突。
+- **wtermd 是纯 Go 静态二进制**：直接 `ioctl` 操作 `/dev/ptmx`、`/dev/pts/N`，无 CGO、无 NDK 依赖。
+- **proot 而非 chroot**：不需要 root；`-0` 伪造 root 身份，`--link2symlink` 让 `apk` 正常安装。
+- **targetSdk = 28**：Android 10+ 禁止 `execve()` 应用数据目录下的文件（W^X），targetSdk ≤ 28 才放行。这是 Termux 长期采用的路线。
+- **rootfs 预置**：`ripgrep`、CA 证书、`libstdc++`、`libgcc_s`（OpenCode 的 musl 二进制仍然依赖这两个 C++ 运行库，缺了会直接报 `libstdc++.so.6 not found`）。
+
+磁盘布局（`/data/data/io.ocandroid.container/files/`）：
+
+```
+bin/       proot, proot-loader, libtalloc.so.2,
+           libandroid-shmem.so, wtermd, opencode(245MB)
+rootfs/    Alpine 3.20 aarch64（可直接改，持久）
+share/     绑定到容器内 /sdcard（平板导入的文件）
+home/      绑定到容器内 /root（所有标签共享）
+tmp/s1/    每个标签一份：proot/ = PROOT_TMP_DIR，guest/ = 绑定到 /tmp
+```
+
+---
+
+## 五、从源码构建
+
+### 方式 A：Android Studio
+
+用 Android Studio（Koala 及以上）打开本目录，等待 Gradle 同步后 Build APK。工程已配置 `namespace`、`minSdk 24`、`targetSdk 28`、`noCompress 'gz','so','tar'`。
+
+### 方式 B：命令行（无需 Gradle，本 APK 即由此产出）
+
+```bash
+export ANDROID_SDK_ROOT=/path/to/android-sdk   # 需 build-tools;34.0.0 + platforms;android-34
+bash tools/fetch_engine.sh 2.4.4               # 从 GitHub Releases 下载引擎（约 123 MB）
+bash tools/build_apk.sh
+# 产物：./OpenCodeContainer-1.2.apk
+```
+
+> 源码压缩包里**不含** 123 MB 的 `opencode.gz`（超资料库上传上限，也没必要重复存）。首次构建前跑一次 `fetch_engine.sh` 即可；换版本就传版本号。
+
+脚本流程：`aapt2 compile` → `aapt2 link`（打包 assets）→ `javac` → `d8` → 塞入 `classes.dex` → `zipalign` → `apksigner`。
+
+### 升级容器内的 OpenCode
+
+**方式一（推荐）：App 内升级**
+
+菜单 `⋮` → **检查 OpenCode 更新…** → 查询 GitHub Releases 最新 tag → 确认后由 App 用系统 HTTPS 下载约 123 MB 的 `opencode-linux-arm64-musl.tar.gz`、解压并原地替换，终端自动重启。
+
+这条路径不依赖容器内的 `curl`/`ssl_client`，因此不受 Alpine busybox 的 TLS 限制。
+
+**方式二：容器内脚本**
+
+```sh
+oc-update            # 查询 GitHub Releases，比较版本，下载并替换
+```
+
+需要容器内可用 `curl`（先跑一次 `oc-setup`）。容器里的 `/opt/oc/bin` 绑定到 App 私有的 `bin/` 目录，所以脚本替换的是真正的持久化二进制，重启不丢。
+
+**方式三：替换内置包**
+
+换掉 `app/src/main/assets/opencode.gz` 后重新构建 APK。
+
+---
+
+## 六、已知限制
+
+| 项 | 说明 |
+|---|---|
+| CPU 架构 | 仅 arm64-v8a。x86_64/armv7 需替换 proot、wtermd、opencode 三份二进制 |
+| 首次启动 | 需解压 245 MB，约 1–2 分钟；此后秒开 |
+| targetSdk 28 | 部分新系统会提示"为旧版 Android 构建"，属预期 |
+| proot 兼容性 | 少数 Android 14/15 机型对 ptrace 有额外限制，若无法启动请用"诊断信息"排查 |
+| 卷屏 | TUI 全屏时用 `PgUp`/`PgDn` 按钮，触摸滚动只在普通缓冲区生效 |
+| 多标签 | 最多 6 个；每个标签一个 proot 进程，跑 opencode 时约多占 100–200 MB |
+| 并发 opencode | 多个标签同时跑 opencode 时共用同一份会话数据库（WAL 模式）。已实测可同时启动，但同一会话内不要双开修改 |
+| 升级 | 需联网；升级时容器会先停止，正在运行的任务会中断 |
+| 后台服务 | 2.x 默认启动本地后台服务（`opencode service`）。proot 下若报 `exited with code 127`，改用 `opencode --standalone` |
+| 文件体积 | 导入/导出是流式复制，不占内存；但数 GB 的文件会耗时较久，建议单次不超过 2 GB |
+| 导入目录 | 只落在 `/sdcard/` 一层，不保留平板上选中的子目录结构 |
+
+### 排查
+
+- App 内 **菜单 → 诊断信息**：显示 proot 能否执行、`proot --version` 输出、rootfs 与 opencode 状态。
+- `adb logcat -s OCContainer OCMain OCWeb`
+
+---
+
+## 七、说明
+
+- 本 App 不含 root 提权，不改系统分区；proot 是**用户态路径重定向**，不是安全沙箱，容器内程序仍以 App 的 uid 运行。
+- API Key 等凭据保存在容器内 `/root/.local/share/opencode/`，随 App 数据一同清除（菜单"重置容器"会删除全部数据）。
+- APK 使用自签名调试证书，仅适合自用/内部分发；上架应用商店需替换签名并满足各商店的 targetSdk 要求。

@@ -1,0 +1,12 @@
+# 统一换行符：脚本在 Windows 上 clone 后仍是 LF，否则 bash 会报 $'\r' 错误
+* text=auto eol=lf
+*.sh text eol=lf
+
+# 二进制文件不做文本转换
+*.png binary
+*.so binary
+*.so.* binary
+*.gz binary
+*.tar.gz binary
+*.jar binary
+*.jks binary

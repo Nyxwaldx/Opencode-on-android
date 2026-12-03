@@ -1,0 +1,34 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'io.ocandroid.container'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "io.ocandroid.container"
+        minSdk 24
+        // 28 on purpose: Android 10+ blocks execve() of files under the app's
+        // data dir for targetSdk >= 29, and this app runs proot/wtermd from there.
+        targetSdk 28
+        versionCode 3
+        versionName "1.2"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    androidResources {
+        // Keep pre-compressed payloads stored so AssetManager can stream them.
+        noCompress 'gz', 'so', 'tar'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+}

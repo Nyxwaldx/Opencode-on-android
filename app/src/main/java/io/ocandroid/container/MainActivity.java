@@ -1,0 +1,1407 @@
+package io.ocandroid.container;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.OpenableColumns;
+import android.text.InputType;
+import android.util.Base64;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.Menu;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+public class MainActivity extends Activity {
+
+    private static final String TAG = "OCMain";
+    private static final int BG = 0xFF0B0E14;
+    private static final int KEY_BG = 0xFF1A2130;
+    private static final int KEY_BG_ACCENT = 0xFF17324F;
+    private static final int KEY_FG = 0xFFC9D1D9;
+    private static final int KEY_FG_ACCENT = 0xFF79C0FF;
+
+    /** Always points at the active tab's container. */
+    private Container container;
+    private TextView btnFiles;
+    private WebView web;
+    private TextView overlay;
+    private TextView title;
+    private LinearLayout macroBar;
+    private LinearLayout keyBar;
+    private LinearLayout tabBar;
+    private List<Macros.Macro> macros;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final List<Session> sessions = new ArrayList<>();
+    private final Object prepareLock = new Object();
+    private volatile Session active;
+    private int nextTabId = 1;
+    private volatile boolean updating;
+
+    /** Each tab is an independent wtermd + proot + shell. */
+    private static final int MAX_TABS = 6;
+
+    /** Version bundled in this APK's assets (kept in sync by the build script). */
+    private static final String BUILD_VERSION = "2.4.4";
+    private volatile boolean pageReady;
+    private int cols = 80, rows = 24;
+    private float fontSize = 13f;
+
+    // ------------------------------------------------------------------ setup
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().setStatusBarColor(0xFF0B0E14);
+        getWindow().setNavigationBarColor(BG);
+
+        overlay = findViewById(R.id.overlay);
+        title = findViewById(R.id.title);
+        macroBar = findViewById(R.id.macroBar);
+        keyBar = findViewById(R.id.keyBar);
+        tabBar = findViewById(R.id.tabBar);
+        web = findViewById(R.id.web);
+
+        macros = Macros.load(this);
+        fontSize = getSharedPreferences("oc_ui", MODE_PRIVATE).getFloat("font", 13f);
+
+        setupWeb();
+        buildKeyBar();
+        buildMacroBar();
+
+        btnFiles = findViewById(R.id.btnFiles);
+        btnFiles.setOnClickListener(v -> importFiles());
+        btnFiles.setOnLongClickListener(v -> {
+            showExportDialog();
+            return true;
+        });
+        findViewById(R.id.btnKb).setOnClickListener(v -> showKeyboard());
+        findViewById(R.id.btnPaste).setOnClickListener(v -> pasteToTerminal());
+        findViewById(R.id.btnMenu).setOnClickListener(v -> showMenu());
+
+        web.loadUrl("file:///android_asset/web/index.html");
+    }
+
+    private void setupWeb() {
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setAllowFileAccess(true);
+        s.setAllowContentAccess(true);
+        s.setSupportZoom(false);
+        s.setBuiltInZoomControls(false);
+        s.setTextZoom(100);
+        s.setLoadWithOverviewMode(false);
+        s.setUseWideViewPort(false);
+        s.setMediaPlaybackRequiresUserGesture(false);
+
+        web.setBackgroundColor(BG);
+        web.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        web.addJavascriptInterface(new Bridge(), "Native");
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                pageReady = true;
+                view.evaluateJavascript("OC.setFont(" + fontSize + ")", null);
+                ensureStarted();
+            }
+        });
+
+        // Terminal size drives the pty window size (soft keyboard shows/hides).
+        web.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            boolean changed = (r - l) != (or - ol) || (b - t) != (ob - ot);
+            if (pageReady && changed) {
+                ui.postDelayed(() -> web.evaluateJavascript("OC.fit()", null), 80);
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- lifecycle
+
+    private final class Session {
+        final int id;
+        final Container container;
+        final ByteArrayOutputStream out = new ByteArrayOutputStream(64 * 1024);
+        String name;
+        boolean flushScheduled;
+        volatile boolean starting;
+        volatile boolean exited;
+        int exitCode;
+
+        Session(int id) {
+            this.id = id;
+            this.container = new Container(MainActivity.this, "s" + id);
+            this.name = "终端 " + id;
+        }
+    }
+
+    private Session byId(int id) {
+        for (Session s : sessions) if (s.id == id) return s;
+        return null;
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    private void ensureStarted() {
+        if (sessions.isEmpty()) {
+            newTab();
+            return;
+        }
+        Session s = active == null ? sessions.get(0) : active;
+        if (!s.container.isRunning() && !s.starting) startSession(s);
+    }
+
+    /** Opens a new tab with its own shell. Shared /root and /sdcard, private /tmp. */
+    private void newTab() {
+        if (sessions.size() >= MAX_TABS) {
+            toast("最多 " + MAX_TABS + " 个标签页");
+            return;
+        }
+        final Session s = new Session(nextTabId++);
+        sessions.add(s);
+        web.evaluateJavascript("OC.newTab(" + s.id + "," + cols + "," + rows + ")", null);
+        activate(s);
+        startSession(s);
+    }
+
+    private void activate(Session s) {
+        if (s == null) return;
+        active = s;
+        container = s.container;
+        web.evaluateJavascript("OC.activate(" + s.id + ")", null);
+        buildTabBar();
+        if (s.exited) {
+            overlay.setVisibility(View.VISIBLE);
+            overlay.setText("会话已结束（退出码 " + s.exitCode + "）\n\n点这里重新启动");
+            overlay.setOnClickListener(v -> {
+                overlay.setOnClickListener(null);
+                restart(s);
+            });
+            title.setText(s.name + " · 已退出 (" + s.exitCode + ")");
+        } else if (s.container.isRunning()) {
+            overlay.setVisibility(View.GONE);
+            overlay.setOnClickListener(null);
+            title.setText(s.name + " · OpenCode");
+        } else {
+            title.setText(s.name);
+        }
+    }
+
+    private void restart(final Session s) {
+        s.exited = false;
+        s.exitCode = 0;
+        overlay.setVisibility(View.GONE);
+        web.evaluateJavascript("OC.clear()", null);
+        startSession(s);
+    }
+
+    private void closeTab(final Session s) {
+        final int idx = sessions.indexOf(s);
+        if (idx < 0) return;
+        sessions.remove(s);
+        web.evaluateJavascript("OC.closeTab(" + s.id + ")", null);
+        new Thread(() -> {
+            s.container.stop();
+            s.container.cleanup();
+        }, "oc-close-" + s.id).start();
+
+        if (sessions.isEmpty()) {
+            active = null;
+            container = null;
+            newTab();
+            return;
+        }
+        if (s == active) {
+            activate(sessions.get(Math.min(idx, sessions.size() - 1)));
+        } else {
+            buildTabBar();
+        }
+    }
+
+    private void closeAllTabs() {
+        for (Session s : new ArrayList<>(sessions)) {
+            s.container.stop();
+            web.evaluateJavascript("OC.closeTab(" + s.id + ")", null);
+        }
+        sessions.clear();
+        active = null;
+        container = null;
+        if (tabBar != null) tabBar.removeAllViews();
+    }
+
+    private void stopAll() {
+        for (Session s : new ArrayList<>(sessions)) {
+            try {
+                s.container.stop();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void cycleTab(int delta) {
+        if (sessions.size() < 2 || active == null) return;
+        int idx = sessions.indexOf(active);
+        int next = ((idx + delta) % sessions.size() + sessions.size()) % sessions.size();
+        activate(sessions.get(next));
+    }
+
+    private void buildTabBar() {
+        if (tabBar == null) return;
+        tabBar.removeAllViews();
+        for (final Session s : sessions) {
+            TextView tv = new TextView(this);
+            tv.setText(s.name);
+            tv.setSingleLine(true);
+            tv.setTextSize(12f);
+            boolean on = (s == active);
+            tv.setTextColor(on ? 0xFFE6EDF3 : 0xFF7D8590);
+            tv.setGravity(Gravity.CENTER);
+            tv.setPadding(dp(12), dp(6), dp(12), dp(6));
+            tv.setFocusable(false);
+            tv.setFocusableInTouchMode(false);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(on ? 0xFF1F2937 : 0x00000000);
+            bg.setCornerRadius(dp(8));
+            tv.setBackground(bg);
+            tv.setOnClickListener(v -> activate(s));
+            tv.setOnLongClickListener(v -> {
+                showTabMenu(s);
+                return true;
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = dp(4);
+            tabBar.addView(tv, lp);
+        }
+
+        TextView add = new TextView(this);
+        add.setText("＋");
+        add.setTextSize(13f);
+        add.setTextColor(KEY_FG_ACCENT);
+        add.setGravity(Gravity.CENTER);
+        add.setPadding(dp(10), dp(4), dp(10), dp(4));
+        add.setFocusable(false);
+        add.setFocusableInTouchMode(false);
+        add.setOnClickListener(v -> newTab());
+        tabBar.addView(add);
+
+        int count = tabBar.getChildCount();
+        if (count > 0) {
+            final View last = tabBar.getChildAt(count - 1);
+            last.post(() -> {
+                HorizontalScrollView hs = (HorizontalScrollView) tabBar.getParent();
+                if (hs != null) hs.smoothScrollTo(last.getRight(), 0);
+            });
+        }
+    }
+
+    private void showTabMenu(final Session s) {
+        final String[] items = {"重命名", "关闭标签页", "新建标签页"};
+        new AlertDialog.Builder(this)
+                .setTitle(s.name)
+                .setItems(items, (d, w) -> {
+                    if (w == 0) renameTab(s);
+                    else if (w == 1) closeTab(s);
+                    else newTab();
+                })
+                .show();
+    }
+
+    private void renameTab(final Session s) {
+        final EditText et = new EditText(this);
+        et.setText(s.name);
+        et.setSingleLine(true);
+        et.setSelection(et.getText().length());
+        int pad = dp(20);
+        et.setPadding(pad, dp(8), pad, dp(8));
+        new AlertDialog.Builder(this)
+                .setTitle("重命名标签页")
+                .setView(et)
+                .setPositiveButton("确定", (d, w) -> {
+                    String v = et.getText().toString().trim();
+                    if (!v.isEmpty()) {
+                        s.name = v;
+                        if (s == active) title.setText(v + " · OpenCode");
+                        buildTabBar();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void startSession(final Session s) {
+        if (s.starting || s.container.isRunning()) return;
+        s.starting = true;
+        s.exited = false;
+        new Thread(() -> {
+            try {
+                if (s == active) {
+                    ui.post(() -> {
+                        overlay.setVisibility(View.VISIBLE);
+                        overlay.setText("正在准备容器…");
+                    });
+                }
+                // Only the first tab pays the unpack cost; the rest reuse it.
+                synchronized (prepareLock) {
+                    if (!s.container.isPrepared()) {
+                        s.container.prepare(listenerFor(s));
+                    }
+                }
+                s.container.start(cols, rows, listenerFor(s));
+                s.starting = false;
+                ui.post(() -> {
+                    buildTabBar();
+                    if (s == active) {
+                        overlay.setVisibility(View.GONE);
+                        overlay.setOnClickListener(null);
+                        title.setText(s.name + " · OpenCode");
+                        web.evaluateJavascript("OC.fit()", null);
+                        web.requestFocus();
+                    }
+                });
+            } catch (Exception e) {
+                s.starting = false;
+                s.exited = true;
+                s.exitCode = -1;
+                Log.e(TAG, "start failed", e);
+                ui.post(() -> {
+                    buildTabBar();
+                    if (s == active) {
+                        overlay.setVisibility(View.VISIBLE);
+                        overlay.setText("启动失败：" + e.getMessage() + "\n\n点此重试");
+                        overlay.setOnClickListener(v -> {
+                            overlay.setOnClickListener(null);
+                            restart(s);
+                        });
+                    }
+                });
+            }
+        }, "oc-start-" + s.id).start();
+    }
+
+    private Container.Listener listenerFor(final Session s) {
+        return new Container.Listener() {
+            @Override
+            public void onStatus(String text, int percent) {
+                ui.post(() -> {
+                    if (s != active) return;
+                    overlay.setVisibility(View.VISIBLE);
+                    overlay.setText(text + "\n\n" + percent + "%");
+                });
+            }
+
+            @Override
+            public void onOutput(byte[] data) {
+                queueOutput(s, data);
+            }
+
+            @Override
+            public void onExit(int code) {
+                if (updating) {
+                    s.starting = false;
+                    return;
+                }
+                s.exited = true;
+                s.exitCode = code;
+                ui.post(() -> {
+                    buildTabBar();
+                    if (s != active) return;
+                    overlay.setVisibility(View.VISIBLE);
+                    overlay.setText("会话已结束（退出码 " + code + "）\n\n点这里重新启动");
+                    overlay.setOnClickListener(v -> {
+                        overlay.setOnClickListener(null);
+                        restart(s);
+                    });
+                    title.setText(s.name + " · 已退出 (" + code + ")");
+                });
+            }
+
+            @Override
+            public void onLog(String msg) {
+                Log.i(TAG, "[tab" + s.id + "] " + msg);
+            }
+        };
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopAll();
+        super.onDestroy();
+    }
+
+    @Override
+    public void onBackPressed() {
+        View focus = getCurrentFocus();
+        if (focus != null) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null && imm.isAcceptingText()) {
+                imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+                return;
+            }
+        }
+        showMenu();
+    }
+
+    /** Physical keyboard fallback: forward unhandled keys straight to the pty. */
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && container != null && container.isRunning()) {
+            int meta = event.getMetaState();
+            boolean ctrl = (meta & KeyEvent.META_CTRL_ON) != 0;
+            boolean alt = (meta & KeyEvent.META_ALT_ON) != 0;
+            if (alt && keyCode >= KeyEvent.KEYCODE_1 && keyCode <= KeyEvent.KEYCODE_9) {
+                runMacro(keyCode - KeyEvent.KEYCODE_1);
+                return true;
+            }
+            // Ctrl+Tab / Ctrl+Shift+Tab walk the tabs (desktop habit, unused by
+            // the shell).
+            if (ctrl && keyCode == KeyEvent.KEYCODE_TAB) {
+                boolean back = (meta & KeyEvent.META_SHIFT_ON) != 0;
+                cycleTab(back ? -1 : 1);
+                return true;
+            }
+            if (ctrl && keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) {
+                container.send(new byte[]{(byte) (keyCode - KeyEvent.KEYCODE_A + 1)});
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    // ------------------------------------------------------------------ output
+
+    private void queueOutput(Session s, byte[] data) {
+        synchronized (s.out) {
+            s.out.write(data, 0, data.length);
+        }
+        if (!s.flushScheduled) {
+            s.flushScheduled = true;
+            ui.postDelayed(() -> flushOutput(s), 16);
+        }
+    }
+
+    private void flushOutput(Session s) {
+        s.flushScheduled = false;
+        if (!pageReady) {
+            // Keep buffering until the xterm page is alive.
+            ui.postDelayed(() -> {
+                s.flushScheduled = true;
+                flushOutput(s);
+            }, 50);
+            return;
+        }
+        // Cap each bridge call: a single huge evalJavascript string can stall
+        // the WebView. xterm keeps partial UTF-8 sequences across writes, so
+        // slicing mid-character is safe.
+        final int limit = 192 * 1024;
+        byte[] chunk;
+        synchronized (s.out) {
+            if (s.out.size() == 0) return;
+            byte[] all = s.out.toByteArray();
+            s.out.reset();
+            if (all.length > limit) {
+                chunk = java.util.Arrays.copyOf(all, limit);
+                s.out.write(all, limit, all.length - limit);
+            } else {
+                chunk = all;
+            }
+        }
+        String b64 = Base64.encodeToString(chunk, Base64.NO_WRAP);
+        web.evaluateJavascript("OC.write(" + s.id + ",'" + b64 + "')", null);
+        synchronized (s.out) {
+            if (s.out.size() > 0 && !s.flushScheduled) {
+                s.flushScheduled = true;
+                ui.postDelayed(() -> flushOutput(s), 8);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- keyboard
+
+    private void showKeyboard() {
+        web.requestFocus();
+        web.evaluateJavascript("OC.focus()", null);
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.showSoftInput(web, InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
+    private String readClip() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null || !cm.hasPrimaryClip()) return "";
+        ClipData cd = cm.getPrimaryClip();
+        if (cd == null || cd.getItemCount() == 0) return "";
+        CharSequence t = cd.getItemAt(0).coerceToText(this);
+        return t == null ? "" : t.toString();
+    }
+
+    private void writeClip(String s) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("opencode", s));
+    }
+
+    private void pasteToTerminal() {
+        String s = readClip();
+        if (s == null || s.isEmpty()) {
+            toast("剪贴板为空");
+            return;
+        }
+        sendText(s);
+    }
+
+    /** Sends keystrokes to the active tab, ignoring taps while no tab exists. */
+    private void sendText(String s) {
+        Container c = container;
+        if (c != null) c.sendText(s);
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    // ------------------------------------------------------------------- keys
+
+    private TextView makeKey(String label, boolean accent, View.OnClickListener click, View.OnLongClickListener longClick) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTextColor(accent ? KEY_FG_ACCENT : KEY_FG);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        // Buttons must not steal focus from the terminal, otherwise the soft
+        // keyboard collapses on every tap.
+        tv.setFocusable(false);
+        tv.setFocusableInTouchMode(false);
+        tv.setIncludeFontPadding(false);
+        int padH = (int) (11 * getResources().getDisplayMetrics().density);
+        int padV = (int) (9 * getResources().getDisplayMetrics().density);
+        tv.setPadding(padH, padV, padH, padV);
+        tv.setMinWidth((int) (44 * getResources().getDisplayMetrics().density));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(accent ? KEY_BG_ACCENT : KEY_BG);
+        bg.setCornerRadius(9 * getResources().getDisplayMetrics().density);
+        bg.setStroke(1, accent ? 0xFF2D5C8A : 0xFF232C3D);
+        tv.setBackground(bg);
+        tv.setOnClickListener(click);
+        if (longClick != null) tv.setOnLongClickListener(longClick);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        int m = (int) (3 * getResources().getDisplayMetrics().density);
+        lp.setMargins(m, m, m, m);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private void buildKeyBar() {
+        keyBar.removeAllViews();
+        addKey("Esc", "\u001b", false);
+        addKey("Tab", "\t", false);
+        keyBar.addView(makeKey("Ctrl", true, v -> showComboPanel(true), null));
+        keyBar.addView(makeKey("Alt", true, v -> showComboPanel(false), null));
+        addKey("←", "\u001b[D", false);
+        addKey("↑", "\u001b[A", false);
+        addKey("↓", "\u001b[B", false);
+        addKey("→", "\u001b[C", false);
+        addKey("Home", "\u001b[H", false);
+        addKey("End", "\u001b[F", false);
+        addKey("PgUp", "\u001b[5~", false);
+        addKey("PgDn", "\u001b[6~", false);
+        addKey("/", "/", false);
+        addKey("|", "|", false);
+        addKey("-", "-", false);
+        addKey("~", "~", false);
+        addKey("\\", "\\", false);
+        addKey("^C", "\u0003", true);
+        addKey("⏎", "\r", true);
+        keyBar.addView(makeKey("中文输入", true, v -> showInputDialog(), null));
+    }
+
+    private void addKey(String label, String payload, boolean accent) {
+        keyBar.addView(makeKey(label, accent, v -> sendText(payload), null));
+    }
+
+    private void buildMacroBar() {
+        macroBar.removeAllViews();
+        macroBar.addView(makeKey("▶ opencode", true, v -> {
+            sendText("opencode\r");
+        }, null));
+        for (int i = 0; i < macros.size(); i++) {
+            final int idx = i;
+            Macros.Macro m = macros.get(i);
+            TextView tv = makeKey(m.label, false,
+                    v -> runMacro(idx),
+                    v -> {
+                        showMacroEditor(idx);
+                        return true;
+                    });
+            macroBar.addView(tv);
+        }
+        macroBar.addView(makeKey("＋", true, v -> showMacroEditor(-1), null));
+    }
+
+    private void runMacro(int idx) {
+        if (idx < 0 || idx >= macros.size()) return;
+        Macros.Macro m = macros.get(idx);
+        if (Macros.KIND_PASTE.equals(m.kind)) {
+            pasteToTerminal();
+        } else {
+            container.send(Macros.decode(m.payload));
+        }
+    }
+
+    /** Ctrl/Alt chord picker — makes <leader> combos reachable from a soft keyboard. */
+    private void showComboPanel(boolean ctrl) {
+        String[] letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+        String[] extra = ctrl
+                ? new String[]{"[", "]", "\\", "/", "@", "^", "_", "空格"}
+                : new String[]{"1", "2", "3", "4", "5", "6", "7", "8", "9", "0", ".", "-"};
+        String[] all = new String[letters.length - 1 + extra.length];
+        System.arraycopy(letters, 1, all, 0, letters.length - 1);
+        System.arraycopy(extra, 0, all, letters.length - 1, extra.length);
+
+        int cols = 6;
+        int rowsN = (int) Math.ceil(all.length / (float) cols);
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (14 * getResources().getDisplayMetrics().density);
+        grid.setPadding(pad, pad, pad, pad);
+        grid.setBackgroundColor(0xFF141A24);
+
+        LinearLayout row = null;
+        for (int i = 0; i < all.length; i++) {
+            if (i % cols == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                grid.addView(row, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+            final String k = all[i];
+            TextView tv = makeKey((ctrl ? "^" : "⌥") + k, true, v -> {
+                sendChord(ctrl, k);
+                if (comboDialog != null) comboDialog.dismiss();
+            }, null);
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) tv.getLayoutParams();
+            lp.weight = 1;
+            lp.width = 0;
+            tv.setLayoutParams(lp);
+            row.addView(tv);
+        }
+        // fill the last row so buttons keep their width
+        int rem = all.length % cols;
+        if (rem != 0 && row != null) {
+            for (int i = 0; i < cols - rem; i++) {
+                View spacer = new View(this);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                spacer.setLayoutParams(lp);
+                row.addView(spacer);
+            }
+        }
+
+        comboDialog = new AlertDialog.Builder(this)
+                .setTitle(ctrl ? "Ctrl + 组合键" : "Alt + 组合键")
+                .setView(grid)
+                .setNegativeButton("关闭", null)
+                .create();
+        comboDialog.show();
+    }
+
+    private AlertDialog comboDialog;
+
+    private void sendChord(boolean ctrl, String k) {
+        if (ctrl) {
+            if (k.equals("空格")) {
+                container.send(new byte[]{0});
+                return;
+            }
+            char c = k.charAt(0);
+            int code;
+            if (c >= 'A' && c <= 'Z') code = c - 'A' + 1;
+            else if (k.equals("[")) code = 0x1b;
+            else if (k.equals("\\")) code = 0x1c;
+            else if (k.equals("]")) code = 0x1d;
+            else if (k.equals("^")) code = 0x1e;
+            else if (k.equals("_") || k.equals("/")) code = 0x1f;
+            else if (k.equals("@")) code = 0x00;
+            else code = c;
+            container.send(new byte[]{(byte) code});
+        } else {
+            container.send(new byte[]{0x1b});
+            sendText(k);
+        }
+    }
+
+    // ------------------------------------------------------------------ input
+
+    private void showInputDialog() {
+        EditText et = new EditText(this);
+        et.setHint("输入文本后发送到终端（支持中文）");
+        et.setMinLines(2);
+        et.setMaxLines(6);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        et.setTextColor(0xFFE6EDF3);
+        et.setHintTextColor(0xFF6E7681);
+        int p = (int) (16 * getResources().getDisplayMetrics().density);
+        et.setPadding(p, p, p, p);
+
+        new AlertDialog.Builder(this)
+                .setTitle("发送到终端")
+                .setView(et)
+                .setPositiveButton("发送并回车", (d, w) -> {
+                    sendText(et.getText().toString());
+                    container.send(new byte[]{'\r'});
+                })
+                .setNeutralButton("仅发送", (d, w) -> sendText(et.getText().toString()))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // ----------------------------------------------------------------- editors
+
+    private void showMacroEditor(int idx) {
+        Macros.Macro cur = idx >= 0 && idx < macros.size() ? macros.get(idx) : null;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = (int) (16 * getResources().getDisplayMetrics().density);
+        box.setPadding(p, p, p, p);
+
+        EditText label = new EditText(this);
+        label.setHint("按钮文字，例如 ^X n 新会话");
+        label.setText(cur != null ? cur.label : "");
+        label.setTextColor(0xFFE6EDF3);
+        box.addView(label);
+
+        EditText payload = new EditText(this);
+        payload.setHint("发送内容，支持 \\x18 \\e \\r \\n，例如 \\x18n");
+        payload.setText(cur != null ? cur.payload : "");
+        payload.setTextColor(0xFFE6EDF3);
+        payload.setTypeface(android.graphics.Typeface.MONOSPACE);
+        box.addView(payload);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle(idx >= 0 ? "编辑快捷键" : "新建快捷键")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    String lb = label.getText().toString().trim();
+                    String pl = payload.getText().toString();
+                    if (lb.isEmpty()) lb = pl;
+                    if (cur != null) {
+                        cur.label = lb;
+                        cur.payload = pl;
+                    } else {
+                        macros.add(new Macros.Macro(lb, pl, Macros.KIND_BYTES));
+                    }
+                    Macros.save(this, macros);
+                    buildMacroBar();
+                })
+                .setNegativeButton("取消", null);
+        if (cur != null) {
+            b.setNeutralButton("删除", (d, w) -> {
+                macros.remove(idx);
+                Macros.save(this, macros);
+                buildMacroBar();
+            });
+        }
+        b.show();
+    }
+
+    private void showMenu() {
+        final String[] items = {
+                "＋ 新建标签页",
+                "重命名当前标签页",
+                "关闭当前标签页",
+                "▶ 启动 OpenCode",
+                "粘贴",
+                "复制所选",
+                "字号 +",
+                "字号 −",
+                "管理快捷键…",
+                "重置快捷键为默认",
+                "重置容器（清空 rootfs 与 home）",
+                "诊断信息",
+                "检查 OpenCode 更新…",
+                "关于 / 快捷键说明"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("OpenCode 容器 · " + sessions.size() + " 个标签")
+                .setItems(items, (d, which) -> {
+                    switch (which) {
+                        case 0:
+                            newTab();
+                            break;
+                        case 1:
+                            if (active != null) renameTab(active);
+                            break;
+                        case 2:
+                            if (active != null) closeTab(active);
+                            break;
+                        case 3:
+                            if (container != null) sendText("opencode\r");
+                            break;
+                        case 4:
+                            pasteToTerminal();
+                            break;
+                        case 5: {
+                            String sel = "";
+                            web.evaluateJavascript("OC.getSelection()", value -> {
+                                if (value != null && value.length() > 2) {
+                                    String text = value.substring(1, value.length() - 1)
+                                            .replace("\\n", "\n").replace("\\\"", "\"");
+                                    writeClip(text);
+                                    toast("已复制 " + text.length() + " 字符");
+                                } else {
+                                    toast("没有选中内容");
+                                }
+                            });
+                            break;
+                        }
+                        case 6:
+                            setFont(fontSize + 1);
+                            break;
+                        case 7:
+                            setFont(Math.max(8, fontSize - 1));
+                            break;
+                        case 8:
+                            showMacroList();
+                            break;
+                        case 9:
+                            Macros.reset(this);
+                            macros = Macros.load(this);
+                            buildMacroBar();
+                            toast("已恢复默认快捷键");
+                            break;
+                        case 10:
+                            confirmReset();
+                            break;
+                        case 11:
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("诊断信息")
+                                    .setMessage(container == null ? "容器未启动" : container.selfTest())
+                                    .setPositiveButton("好", null)
+                                    .show();
+                            break;
+                        case 12:
+                            checkUpdate();
+                            break;
+                        case 13:
+                            showHelp();
+                            break;
+                    }
+                })
+                .show();
+    }
+
+    private void showMacroList() {
+        String[] names = new String[macros.size()];
+        for (int i = 0; i < macros.size(); i++) {
+            names[i] = macros.get(i).label + "    " + macros.get(i).payload;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("点击编辑")
+                .setItems(names, (d, which) -> showMacroEditor(which))
+                .setNeutralButton("新建", (d, w) -> showMacroEditor(-1))
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void setFont(float size) {
+        fontSize = size;
+        getSharedPreferences("oc_ui", MODE_PRIVATE).edit().putFloat("font", size).apply();
+        web.evaluateJavascript("OC.setFont(" + size + ")", null);
+    }
+
+    private void confirmReset() {
+        new AlertDialog.Builder(this)
+                .setTitle("重置容器？")
+                .setMessage("将删除 rootfs 与 /root 下的所有文件（包括代码与登录凭据），并重新解压。\n\n"
+                        + "所有标签页都会被关闭。")
+                .setPositiveButton("重置", (d, w) -> new Thread(() -> {
+                    try {
+                        for (Session s : new ArrayList<>(sessions)) s.container.stop();
+                        ui.post(() -> {
+                            overlay.setVisibility(View.VISIBLE);
+                            overlay.setText("正在重置容器…");
+                        });
+                        Container c = active != null ? active.container
+                                : new Container(MainActivity.this, "reset");
+                        c.factoryReset(new Container.Listener() {
+                            @Override
+                            public void onStatus(String text, int percent) {
+                                ui.post(() -> {
+                                    overlay.setVisibility(View.VISIBLE);
+                                    overlay.setText(text + "\n\n" + percent + "%");
+                                });
+                            }
+
+                            @Override
+                            public void onOutput(byte[] data) {
+                            }
+
+                            @Override
+                            public void onExit(int code) {
+                            }
+
+                            @Override
+                            public void onLog(String msg) {
+                            }
+                        });
+                        ui.post(() -> {
+                            overlay.setVisibility(View.GONE);
+                            closeAllTabs();
+                            newTab();
+                        });
+                    } catch (Exception e) {
+                        ui.post(() -> toast("重置失败：" + e.getMessage()));
+                    }
+                }, "oc-reset").start())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // ---------------------------------------------------------- file transfer
+
+    private static final int REQ_IMPORT = 1001;
+    private static final int REQ_EXPORT = 1002;
+
+    /** The file picked in /sdcard that we are about to write to the tablet. */
+    private File exportSource;
+
+    /**
+     * Pick one or more files from the tablet's storage and copy them into the
+     * container's /sdcard. Works without any network or extra permission: the
+     * system picker hands us a readable URI.
+     */
+    private void importFiles() {
+        if (container == null) {
+            toast("容器尚未就绪");
+            return;
+        }
+        container.shareDir().mkdirs();
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(i, REQ_IMPORT);
+        } catch (Exception e) {
+            toast("没有可用的文件选择器");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null) return;
+
+        if (req == REQ_IMPORT) {
+            List<Uri> uris = new ArrayList<>();
+            ClipData cd = data.getClipData();
+            if (cd != null) {
+                for (int i = 0; i < cd.getItemCount(); i++) uris.add(cd.getItemAt(i).getUri());
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            if (!uris.isEmpty()) copyIntoContainer(uris);
+        } else if (req == REQ_EXPORT && data.getData() != null) {
+            File src = exportSource;
+            exportSource = null;
+            if (src != null) writeToTablet(src, data.getData());
+        }
+    }
+
+    private void copyIntoContainer(final List<Uri> uris) {
+        overlay.setOnClickListener(null);
+        overlay.setVisibility(View.VISIBLE);
+        overlay.setText("正在导入文件…\n\n0 / " + uris.size());
+        new Thread(() -> {
+            List<String> ok = new ArrayList<>();
+            List<String> failed = new ArrayList<>();
+            long total = 0;
+            for (int i = 0; i < uris.size(); i++) {
+                final int n = i + 1;
+                ui.post(() -> overlay.setText("正在导入文件…\n\n" + n + " / " + uris.size()));
+                try {
+                    String name = copyOne(uris.get(i), container.shareDir());
+                    ok.add(name);
+                    total += new File(container.shareDir(), name).length();
+                } catch (Exception e) {
+                    failed.add(describe(uris.get(i)));
+                }
+            }
+            final long bytes = total;
+            ui.post(() -> {
+                overlay.setVisibility(View.GONE);
+                StringBuilder sb = new StringBuilder();
+                if (!ok.isEmpty()) {
+                    sb.append("已导入 ").append(ok.size()).append(" 个文件（")
+                            .append(human(bytes)).append("）到容器内 /sdcard/\n\n");
+                    int show = Math.min(ok.size(), 6);
+                    for (int i = 0; i < show; i++) sb.append("· ").append(ok.get(i)).append("\n");
+                    if (ok.size() > show) sb.append("· …共 ").append(ok.size()).append(" 个\n");
+                    sb.append("\n容器内路径：/sdcard/").append(ok.get(0))
+                      .append(ok.size() > 1 ? " 等" : "");
+                }
+                if (!failed.isEmpty()) {
+                    sb.append("\n\n失败：").append(failed.size()).append(" 个（")
+                            .append(failed.get(0)).append("）");
+                }
+                new AlertDialog.Builder(this)
+                        .setTitle(ok.isEmpty() ? "导入失败" : "导入完成")
+                        .setMessage(sb.toString())
+                        .setPositiveButton("好", null)
+                        .show();
+            });
+        }, "oc-import").start();
+    }
+
+    /** Copies one URI into dir and returns the final file name. */
+    private String copyOne(Uri uri, File dir) throws IOException {
+        String name = displayName(uri);
+        if (name == null || name.trim().isEmpty()) {
+            name = "file-" + System.currentTimeMillis();
+        }
+        name = name.replace('/', '_').replace('\\', '_');
+        File out = uniqueFile(dir, name);
+        InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) throw new IOException("无法读取该文件");
+        try {
+            OutputStream os = new FileOutputStream(out);
+            try {
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
+                os.flush();
+            } finally {
+                os.close();
+            }
+        } finally {
+            in.close();
+        }
+        return out.getName();
+    }
+
+    private String displayName(Uri uri) {
+        try (android.database.Cursor c = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String v = c.getString(idx);
+                    if (v != null && !v.isEmpty()) return v;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String p = uri.getLastPathSegment();
+        if (p == null) return null;
+        int slash = p.lastIndexOf('/');
+        return slash >= 0 ? p.substring(slash + 1) : p;
+    }
+
+    private String describe(Uri uri) {
+        String n = displayName(uri);
+        return n == null ? uri.toString() : n;
+    }
+
+    private static File uniqueFile(File dir, String name) {
+        File f = new File(dir, name);
+        if (!f.exists()) return f;
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; i < 1000; i++) {
+            f = new File(dir, base + " (" + i + ")" + ext);
+            if (!f.exists()) return f;
+        }
+        return new File(dir, base + "-" + System.currentTimeMillis() + ext);
+    }
+
+    private static String human(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0);
+        return String.format(java.util.Locale.US, "%.2f GB", bytes / 1073741824.0);
+    }
+
+    /** Long press: pick a file from the container and save it to the tablet. */
+    private void showExportDialog() {
+        if (container == null) {
+            toast("容器尚未就绪");
+            return;
+        }
+        File dir = container.shareDir();
+        File[] all = dir.listFiles();
+        final List<File> files = new ArrayList<>();
+        if (all != null) {
+            for (File f : all) if (f.isFile()) files.add(f);
+        }
+        if (files.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("容器内没有文件")
+                    .setMessage("点 ⇄ 从平板导入文件，它们会出现在容器内 /sdcard/。\n"
+                            + "也可以让 opencode 把生成的文件写到 /sdcard/，再长按 ⇄ 导出到平板。")
+                    .setPositiveButton("好", null)
+                    .show();
+            return;
+        }
+        files.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        String[] items = new String[files.size()];
+        for (int i = 0; i < files.size(); i++) {
+            items[i] = files.get(i).getName() + "   (" + human(files.get(i).length()) + ")";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("导出到平板")
+                .setItems(items, (d, w) -> startExport(files.get(w)))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void startExport(File f) {
+        exportSource = f;
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/octet-stream");
+        i.putExtra(Intent.EXTRA_TITLE, f.getName());
+        try {
+            startActivityForResult(i, REQ_EXPORT);
+        } catch (Exception e) {
+            toast("没有可用的保存位置");
+        }
+    }
+
+    private void writeToTablet(File src, Uri dst) {
+        new Thread(() -> {
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = getContentResolver().openOutputStream(dst)) {
+                if (out == null) throw new IOException("无法写入");
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+                out.flush();
+                ui.post(() -> toast("已保存 " + src.getName()));
+            } catch (Exception e) {
+                ui.post(() -> toast("导出失败：" + e.getMessage()));
+            }
+        }, "oc-export").start();
+    }
+
+    // ----------------------------------------------------------------- update
+
+    private String installedVersion() {
+        return getSharedPreferences("oc_ui", MODE_PRIVATE).getString("oc_ver", BUILD_VERSION);
+    }
+
+    private void checkUpdate() {
+        toast("检查更新中…");
+        new Thread(() -> {
+            try {
+                String[] latest = Updater.latest();
+                String cur = installedVersion();
+                ui.post(() -> showUpdateDialog(cur, latest[0], latest[1]));
+            } catch (Exception e) {
+                ui.post(() -> toast("检查失败：" + e.getMessage()));
+            }
+        }, "oc-check").start();
+    }
+
+    private void showUpdateDialog(String cur, String latest, String url) {
+        if (Updater.compare(cur, latest) >= 0) {
+            new AlertDialog.Builder(this)
+                    .setTitle("已是最新")
+                    .setMessage("当前版本 " + cur + " 已是 GitHub 上的最新正式版。")
+                    .setPositiveButton("好", null)
+                    .show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("发现新版本 " + latest)
+                .setMessage("当前 " + cur + "  →  最新 " + latest
+                        + "\n\n将下载约 125 MB 并替换容器内的引擎，完成后终端会自动重启。")
+                .setPositiveButton("升级", (d, w) -> doUpdate(latest, url))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void doUpdate(String version, String url) {
+        updating = true;
+        overlay.setOnClickListener(null);
+        overlay.setVisibility(View.VISIBLE);
+        overlay.setText("正在升级 OpenCode…\n\n准备中");
+        new Thread(() -> {
+            try {
+                stopAll();
+                updating = true;
+                Updater.install(version, url,
+                        new java.io.File(getFilesDir(), "bin"),
+                        new java.io.File(getFilesDir(), "tmp"),
+                        new Updater.Cb() {
+                            @Override
+                            public void onStatus(String text, int percent) {
+                                ui.post(() -> overlay.setText("正在升级 OpenCode…\n\n" + text + "  " + percent + "%"));
+                            }
+
+                            @Override
+                            public void onDone(String v) {
+                                ui.post(() -> {
+                                    getSharedPreferences("oc_ui", MODE_PRIVATE).edit().putString("oc_ver", v).apply();
+                                    updating = false;
+                                    overlay.setVisibility(View.GONE);
+                                    toast("已升级到 " + v);
+                                    closeAllTabs();
+                                    newTab();
+                                });
+                            }
+
+                            @Override
+                            public void onError(String msg) {
+                                ui.post(() -> {
+                                    updating = false;
+                                    overlay.setVisibility(View.GONE);
+                                    toast("升级失败：" + msg);
+                                    closeAllTabs();
+                                    newTab();
+                                });
+                            }
+                        });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    updating = false;
+                    overlay.setVisibility(View.GONE);
+                    toast("升级失败：" + e.getMessage());
+                    closeAllTabs();
+                    newTab();
+                });
+            }
+        }, "oc-update").start();
+    }
+
+    private void showHelp() {
+        new AlertDialog.Builder(this)
+                .setTitle("快捷键说明")
+                .setMessage(
+                        "屏幕键条：Esc / Tab / Ctrl / Alt / 方向键 / Home / End / PgUp / PgDn\n\n" +
+                                "Ctrl、Alt 会弹出组合键面板，用于输入手机软键盘打不出的组合键。\n\n" +
+                                "OpenCode 的 leader 键是 Ctrl+X，因此「新会话」= ^X 然后 n，已做成独立按钮：\n" +
+                                "  ^X n 新会话   ^X m 模型列表   ^X a Agent 列表\n" +
+                                "  ^X l 会话列表  ^X u 撤销       ^X c 压缩上下文\n\n" +
+                                "Shift+Tab 切换 Agent；Ctrl+J 在输入框内换行；Esc 中断回答。\n\n" +
+                                "物理键盘：Alt+1..9 触发第 N 个宏，Ctrl+字母 直接透传。\n\n" +
+                                "长按任意宏按钮可修改它发送的内容（支持 \\x18 这类转义）。\n\n" +
+                                "首次使用请先执行：opencode auth login")
+                .setPositiveButton("好", null)
+                .show();
+    }
+
+    // ------------------------------------------------------------------ bridge
+
+    private class Bridge {
+        @JavascriptInterface
+        public void ready() {
+            ui.post(() -> {
+                pageReady = true;
+                ensureStarted();
+            });
+        }
+
+        @JavascriptInterface
+        public void send(int tabId, String b64) {
+            Session s = byId(tabId);
+            if (s == null) return;
+            try {
+                s.container.send(Base64.decode(b64, Base64.NO_WRAP));
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public void resize(int tabId, int c, int r) {
+            if (active != null && active.id == tabId) {
+                cols = c;
+                rows = r;
+            }
+            Session s = byId(tabId);
+            if (s != null) s.container.resize(c, r);
+        }
+
+        @JavascriptInterface
+        public void log(String msg) {
+            Log.i("OCWeb", msg);
+        }
+
+        @JavascriptInterface
+        public String clipboard() {
+            return readClip();
+        }
+
+        @JavascriptInterface
+        public void setClipboard(String s) {
+            writeClip(s);
+        }
+
+        @JavascriptInterface
+        public void macro(int i) {
+            ui.post(() -> runMacro(i));
+        }
+
+        @JavascriptInterface
+        public void askInput() {
+            ui.post(MainActivity.this::showInputDialog);
+        }
+
+        @JavascriptInterface
+        public void paste() {
+            ui.post(MainActivity.this::pasteToTerminal);
+        }
+
+        @JavascriptInterface
+        public void toastMsg(String s) {
+            ui.post(() -> toast(s));
+        }
+
+        @JavascriptInterface
+        public void title(int tabId, String t) {
+            Session s = byId(tabId);
+            if (s == null || s != active || t == null) return;
+            ui.post(() -> title.setText(s.name + " · " + t));
+        }
+    }
+}
