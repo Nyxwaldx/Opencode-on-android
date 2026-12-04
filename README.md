@@ -2,7 +2,7 @@
 
 把 **CLI 版 OpenCode** 装进一个自带 Linux 环境的安卓 App。免 root、离线可用，支持**多标签页并行任务**，并把 OpenCode 依赖的 `Ctrl+X` leader 组合键做成屏幕上的**一键快捷键**——手机软键盘打不出来的组合，点一下就行。
 
-- 交付物：`OpenCodeContainer-1.6.2.apk`（131 MB，已签名，versionCode 9，可直接安装）
+- 交付物：`OpenCodeContainer-1.7.0.apk`（131 MB，已签名，versionCode 10，可直接安装）
 - 源码：本目录（Android Studio 工程 + 无 Gradle 的命令行构建脚本）
 - 容器内 OpenCode 版本：**2.4.4**（arm64 musl 单文件，已内置，无需联网安装）
 
@@ -33,7 +33,7 @@ OpenCode 是 TUI 程序，日常操作大量依赖组合键：
 
 **要求**：Android 7.0+（minSdk 24），**arm64** 设备，约 400 MB 可用空间。
 
-1. 安装 `OpenCodeContainer-1.6.2.apk`（需允许"未知来源"）。
+1. 安装 `OpenCodeContainer-1.7.0.apk`（需允许"未知来源"）。
 2. 首次启动会自动解压运行时：Alpine rootfs（6 MB）+ OpenCode 引擎（245 MB）。进度显示在屏幕上，一般 1–2 分钟，**只需一次**。
 3. 进入终端后：
 
@@ -161,6 +161,24 @@ oc-help               # 随时查看快捷键
 
 > **1.6.2 修复**：此前版本启动 wtermd 时漏传 `-home`，宿主 `home/` 并未真正挂载到容器 `/root`，导致配置中心写入的文件容器内读不到、导出的 `/root` 也扫错了目录。1.6.2 已补上 `-home` 挂载；升级后首次启动会把旧版遗留在 `rootfs/root` 下的会话、登录凭据、项目**无覆盖合并**进 `home/`（已有新文件优先保留），不会丢数据。
 
+### 3.7 后台运行
+
+切到别的应用、锁屏，或者把平板放在一边跑长任务，AI 会继续写代码 —— 不会因为界面不可见被系统冻结。
+
+实现方式：`wtermd / proot / opencode` 都是本应用进程的子进程，所以切后台时启动一个**前台服务**（`OcKeepAliveService`）把进程钉住，并按需持有一个 `PARTIAL_WAKE_LOCK` 防止 CPU 休眠。
+
+| 项 | 说明 |
+|---|---|
+| 触发 | 界面不可见（Home / 切换应用 / 锁屏）且至少有一个会话在跑 |
+| 通知 | 常驻「OpenCode 正在后台运行 · N 个会话运行中」，点通知回到 App，点「停止全部」一次性结束所有标签 |
+| 唤醒锁 | 默认开启；「后台运行设置」里可关（关掉后长任务在深度休眠时可能变慢） |
+| 输出 | 后台期间不再往 WebView 刷，先缓存在内存（每会话上限 4 MB），回到 App 时补齐；超出上限会丢弃较早内容并插入一行提示 |
+| 设置入口 | 菜单 `⋮` → **📌 后台运行设置**，可开关保活、开关唤醒锁、跳转系统「电池优化」 |
+
+> **国产 ROM 注意**：小米 / 华为 / OPPO / vivo 等系统还会额外限制后台。请在系统设置里允许本应用「后台运行 / 自启动」，并在「电池优化」里设为**不优化**（设置面板里有直达按钮），否则仍可能被清掉。
+>
+> 从最近任务里划掉本应用会主动结束所有会话（避免下次打开出现重复进程）；想让它一直跑，请**不要划掉任务卡片**，直接从通知返回即可。
+
 ## 四、架构
 
 ```
@@ -217,7 +235,7 @@ tmp/s1/    每个标签一份：proot/ = PROOT_TMP_DIR，guest/ = 绑定到 /tmp
 export ANDROID_SDK_ROOT=/path/to/android-sdk   # 需 build-tools;34.0.0 + platforms;android-34
 bash tools/fetch_engine.sh 2.4.4               # 从 GitHub Releases 下载引擎（约 123 MB）
 bash tools/build_apk.sh
-# 产物：./OpenCodeContainer-1.6.2.apk
+# 产物：./OpenCodeContainer-1.7.0.apk
 ```
 
 > 源码压缩包里**不含** 123 MB 的 `opencode.gz`（超资料库上传上限，也没必要重复存）。首次构建前跑一次 `fetch_engine.sh` 即可；换版本就传版本号。
@@ -260,6 +278,7 @@ oc-update            # 查询 GitHub Releases，比较版本，下载并替换
 | 多标签 | 最多 6 个；每个标签一个 proot 进程，跑 opencode 时约多占 100–200 MB |
 | 并发 opencode | 多个标签同时跑 opencode 时共用同一份会话数据库（WAL 模式）。已实测可同时启动，但同一会话内不要双开修改 |
 | 升级 | 需联网；升级时容器会先停止，正在运行的任务会中断 |
+| 后台运行 | 切后台/锁屏后由前台服务保活，通知栏常驻；国产 ROM 需额外允许「后台运行 / 自启动」，否则仍可能被清掉。从最近任务划掉应用会结束会话 |
 | 后台服务 | 2.x 默认启动本地后台服务（`opencode service`）。proot 下若报 `exited with code 127`，改用 `opencode --standalone` |
 | 文件体积 | 导入/导出是流式复制，不占内存；但数 GB 的文件会耗时较久，建议单次不超过 2 GB |
 | 导入目录 | 只落在 `/sdcard/` 一层，不保留平板上选中的子目录结构 |

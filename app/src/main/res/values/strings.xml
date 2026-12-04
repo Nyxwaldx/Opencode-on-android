@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">OpenCode</string>
+    <string name="bg_channel_name">后台运行</string>
+    <string name="bg_channel_desc">保持 OpenCode 会话在后台继续运行</string>
+    <string name="bg_title">OpenCode 正在后台运行</string>
+    <string name="bg_stop_all">停止全部</string>
 </resources>

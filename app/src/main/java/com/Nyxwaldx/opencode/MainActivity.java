@@ -2,17 +2,22 @@ package com.Nyxwaldx.opencode;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.Base64;
 import android.util.Log;
@@ -29,6 +34,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
+import android.widget.CheckBox;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -78,6 +84,19 @@ public class MainActivity extends Activity {
     /** Each tab is an independent wtermd + proot + shell. */
     private static final int MAX_TABS = 6;
 
+    /** Background keep-alive settings (foreground service + wake lock). */
+    static final String PREF_BG = "oc_bg";
+    static final String KEY_BG_ENABLED = "enabled";
+    static final String KEY_BG_WAKE = "wake";
+    /** While in background we stop pumping output into the WebView; cap the backlog. */
+    private static final int MAX_BG_BUFFER = 4 * 1024 * 1024;
+    private static final byte[] BG_TRUNCATED =
+            "\r\n[后台输出过多，已丢弃较早内容]\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    private boolean bgEnabled = true;
+    private boolean bgWake = true;
+    private volatile boolean inForeground = true;
+    private BroadcastReceiver stopAllReceiver;
+
     /** Version bundled in this APK's assets (kept in sync by the build script). */
     private static final String BUILD_VERSION = "2.4.4";
     private volatile boolean pageReady;
@@ -103,6 +122,14 @@ public class MainActivity extends Activity {
 
         macros = Macros.load(this);
         fontSize = getSharedPreferences("oc_ui", MODE_PRIVATE).getFloat("font", 13f);
+
+        SharedPreferences bg = getSharedPreferences(PREF_BG, MODE_PRIVATE);
+        bgEnabled = bg.getBoolean(KEY_BG_ENABLED, true);
+        bgWake = bg.getBoolean(KEY_BG_WAKE, true);
+        // Create the channel now (while visible) so the system permission
+        // prompt, if any, shows up here instead of when we go to background.
+        OcKeepAliveService.ensureChannel(this);
+        registerStopAllReceiver();
 
         setupWeb();
         buildKeyBar();
@@ -392,6 +419,7 @@ public class MainActivity extends Activity {
                 s.starting = false;
                 ui.post(() -> {
                     buildTabBar();
+                    updateKeepAlive();
                     if (s == active) {
                         overlay.setVisibility(View.GONE);
                         overlay.setOnClickListener(null);
@@ -446,6 +474,7 @@ public class MainActivity extends Activity {
                 s.exitCode = code;
                 ui.post(() -> {
                     buildTabBar();
+                    updateKeepAlive();
                     if (s != active) return;
                     overlay.setVisibility(View.VISIBLE);
                     overlay.setText("会话已结束（退出码 " + code + "）\n\n点这里重新启动");
@@ -464,9 +493,109 @@ public class MainActivity extends Activity {
         };
     }
 
+    // ------------------------------------------------- background keep-alive
+
+    private void registerStopAllReceiver() {
+        stopAllReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                if (i == null || !OcKeepAliveService.ACTION_STOP_ALL.equals(i.getAction())) return;
+                for (Session s : sessions) {
+                    s.exited = true;
+                    s.exitCode = -1;
+                }
+                OcKeepAliveService.stop(MainActivity.this);
+                buildTabBar();
+                if (active != null) activate(active);
+                toast("已停止全部会话");
+                // Killing proot can take a moment; never block the UI thread.
+                new Thread(MainActivity.this::stopAll, "oc-stop-all").start();
+            }
+        };
+        IntentFilter f = new IntentFilter(OcKeepAliveService.ACTION_STOP_ALL);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(stopAllReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(stopAllReceiver, f);
+        }
+    }
+
+    private int runningCount() {
+        int n = 0;
+        for (Session s : sessions) if (s.container.isRunning()) n++;
+        return n;
+    }
+
+    /** Runs the foreground service only while we are invisible and have work to do. */
+    private void updateKeepAlive() {
+        int n = runningCount();
+        if (!inForeground && bgEnabled && n > 0) {
+            OcKeepAliveService.start(this, n, bgWake);
+        } else {
+            OcKeepAliveService.stop(this);
+        }
+    }
+
+    /** Drains output that accumulated while the WebView was hidden. */
+    private void flushAll() {
+        for (Session s : new ArrayList<>(sessions)) {
+            synchronized (s.out) {
+                if (s.out.size() == 0 || s.flushScheduled) continue;
+                s.flushScheduled = true;
+            }
+            ui.post(() -> flushOutput(s));
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        inForeground = true;
+        OcKeepAliveService.stop(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        inForeground = true;
+        flushAll();
+        if (pageReady) web.evaluateJavascript("OC.fit()", null);
+    }
+
+    @Override
+    protected void onStop() {
+        inForeground = false;
+        updateKeepAlive();
+        super.onStop();
+    }
+
     @Override
     protected void onDestroy() {
-        stopAll();
+        inForeground = false;
+        OcKeepAliveService.stop(this);
+        if (stopAllReceiver != null) {
+            try {
+                unregisterReceiver(stopAllReceiver);
+            } catch (Exception ignored) {
+            }
+            stopAllReceiver = null;
+        }
+        // Killing proot can take seconds per tab; bound the wait so the main
+        // thread is never stuck long enough to trip an ANR watchdog.
+        final List<Session> copy = new ArrayList<>(sessions);
+        Thread t = new Thread(() -> {
+            for (Session s : copy) {
+                try {
+                    s.container.stop();
+                } catch (Exception ignored) {
+                }
+            }
+        }, "oc-destroy");
+        t.start();
+        try {
+            t.join(1500);
+        } catch (InterruptedException ignored) {
+        }
         super.onDestroy();
     }
 
@@ -514,8 +643,19 @@ public class MainActivity extends Activity {
     private void queueOutput(Session s, byte[] data) {
         synchronized (s.out) {
             s.out.write(data, 0, data.length);
+            // While hidden nothing drains the buffer, so keep it bounded: a
+            // long build log must not be able to OOM the process.
+            if (s.out.size() > MAX_BG_BUFFER) {
+                byte[] all = s.out.toByteArray();
+                int keep = MAX_BG_BUFFER / 2;
+                s.out.reset();
+                s.out.write(BG_TRUNCATED, 0, BG_TRUNCATED.length);
+                s.out.write(all, all.length - keep, keep);
+            }
         }
-        if (!s.flushScheduled) {
+        // No JS pumping in background: it burns battery, and some ROMs pause
+        // the WebView anyway. onStart() flushes everything we kept.
+        if (inForeground && !s.flushScheduled) {
             s.flushScheduled = true;
             ui.postDelayed(() -> flushOutput(s), 16);
         }
@@ -524,11 +664,16 @@ public class MainActivity extends Activity {
     private void flushOutput(Session s) {
         s.flushScheduled = false;
         if (!pageReady) {
+            if (!inForeground) return;   // onStart() will flush once the page is back
             // Keep buffering until the xterm page is alive.
             ui.postDelayed(() -> {
                 s.flushScheduled = true;
                 flushOutput(s);
             }, 50);
+            return;
+        }
+        if (!inForeground) {
+            // Hidden: hold the bytes (bounded in queueOutput) until onStart().
             return;
         }
         // Cap each bridge call: a single huge evalJavascript string can stall
@@ -864,7 +1009,8 @@ public class MainActivity extends Activity {
                 "诊断信息",
                 "检查 OpenCode 更新…",
                 "⚙ 配置中心：API Key / AGENTS.md / 模型",
-                "关于 / 快捷键说明"
+                "关于 / 快捷键说明",
+                "📌 后台运行设置（保活 / 常驻通知）"
         };
         new AlertDialog.Builder(this)
                 .setTitle("OpenCode 容器 · " + sessions.size() + " 个标签")
@@ -932,6 +1078,9 @@ public class MainActivity extends Activity {
                             break;
                         case 14:
                             showHelp();
+                            break;
+                        case 15:
+                            showBackgroundSettings();
                             break;
                     }
                 })
@@ -2148,6 +2297,79 @@ public class MainActivity extends Activity {
         dlg.show();
     }
 
+    private void showBackgroundSettings() {
+        final SharedPreferences prefs = getSharedPreferences(PREF_BG, MODE_PRIVATE);
+
+        final CheckBox cbRun = new CheckBox(this);
+        cbRun.setText("切到后台时保持会话运行（前台服务）");
+        cbRun.setChecked(prefs.getBoolean(KEY_BG_ENABLED, true));
+
+        final CheckBox cbWake = new CheckBox(this);
+        cbWake.setText("后台保持 CPU 唤醒（长任务更稳，略耗电）");
+        cbWake.setChecked(prefs.getBoolean(KEY_BG_WAKE, true));
+
+        TextView note = new TextView(this);
+        note.setText("· 切到后台或锁屏后，通知栏会出现一条常驻通知；点「停止全部」可结束所有标签页。\n"
+                + "· 后台输出先缓存（每个会话上限 4 MB），回到 App 时补齐；超出上限会丢弃较早内容。\n"
+                + "· 国产 ROM（小米 / 华为 / OPPO / vivo 等）请在系统设置里再允许「后台运行 / 自启动」，"
+                + "否则仍可能被系统清掉。\n"
+                + "· 从最近任务里划掉本应用会结束会话，避免下次打开时残留重复进程。");
+        note.setTextSize(12.5f);
+        note.setTextColor(0xFF8B949E);
+        note.setLineSpacing(dp(2), 1f);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        box.setPadding(pad, dp(8), pad, 0);
+        box.addView(cbRun, new LinearLayout.LayoutParams(-1, -2));
+        box.addView(cbWake, new LinearLayout.LayoutParams(-1, -2));
+        box.addView(note, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+
+        new AlertDialog.Builder(this)
+                .setTitle("后台运行")
+                .setView(sv)
+                .setPositiveButton("保存", (d, w) -> {
+                    bgEnabled = cbRun.isChecked();
+                    bgWake = cbWake.isChecked();
+                    prefs.edit()
+                            .putBoolean(KEY_BG_ENABLED, bgEnabled)
+                            .putBoolean(KEY_BG_WAKE, bgWake)
+                            .apply();
+                    updateKeepAlive();
+                    toast(bgEnabled ? "后台保活已开启" : "后台保活已关闭");
+                })
+                .setNeutralButton("电池优化设置", (d, w) -> openBatterySettings())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void openBatterySettings() {
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.os.PowerManager pm =
+                        (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                    toast("已经忽略电池优化，无需再设置");
+                    return;
+                }
+                startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName())));
+                return;
+            }
+        } catch (Exception ignored) {
+            // Some ROMs do not export that activity; fall through.
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Exception e) {
+            toast("打不开系统设置，请手动在「电池」里允许本应用后台运行");
+        }
+    }
+
     private void showHelp() {
         new AlertDialog.Builder(this)
                 .setTitle("快捷键说明")
@@ -2160,6 +2382,8 @@ public class MainActivity extends Activity {
                                 "Shift+Tab 切换 Agent；Ctrl+J 在输入框内换行；Esc 中断回答。\n\n" +
                                 "物理键盘：Alt+1..9 触发第 N 个宏，Ctrl+字母 直接透传。\n\n" +
                                 "长按任意宏按钮可修改它发送的内容（支持 \\x18 这类转义）。\n\n" +
+                                "后台：切走或锁屏后会话继续运行，通知栏可一键停止全部。\n" +
+                                "设置入口：菜单 → 📌 后台运行设置。\n\n" +
                                 "首次使用请先执行：opencode auth login")
                 .setPositiveButton("好", null)
                 .show();

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar icon: a rounded terminal frame with a prompt arrow. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M3,4.5h18v15H3zM6,7.5v9h12v-9z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M7.4,9.6l2.4,2.4 -2.4,2.4 1.06,1.06 3.46,-3.46 -3.46,-3.46z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12.8,14.4h4.4v1.5h-4.4z" />
+</vector>
