@@ -47,15 +47,15 @@ public final class OcConfig {
         PRESETS.add(new Provider("anthropic", "Anthropic（Claude）", "ANTHROPIC_API_KEY",
                 "anthropic/claude-sonnet-5-5"));
         PRESETS.add(new Provider("openai", "OpenAI（GPT）", "OPENAI_API_KEY",
-                "openai/gpt-5.2-codex"));
+                "openai/gpt-5.4"));
         PRESETS.add(new Provider("google", "Google（Gemini）", "GOOGLE_GENERATIVE_AI_API_KEY",
-                "google/gemini-3-pro"));
+                "google/gemini-pro-latest"));
         PRESETS.add(new Provider("openrouter", "OpenRouter（聚合）", "OPENROUTER_API_KEY",
                 "openrouter/anthropic/claude-sonnet-5.5"));
         PRESETS.add(new Provider("deepseek", "DeepSeek", "DEEPSEEK_API_KEY",
-                "deepseek/deepseek-chat"));
-        PRESETS.add(new Provider("xai", "xAI（Grok）", "XAI_API_KEY", "xai/grok-4"));
-        PRESETS.add(new Provider("groq", "Groq", "GROQ_API_KEY", "groq/kimi-k2"));
+                "deepseek/deepseek-v4-pro"));
+        PRESETS.add(new Provider("xai", "xAI（Grok）", "XAI_API_KEY", "xai/grok-4.7"));
+        PRESETS.add(new Provider("groq", "Groq", "GROQ_API_KEY", "groq/llama-3.3-70b-versatile"));
     }
 
     public static List<Provider> presets() {

@@ -1210,9 +1210,22 @@ public class MainActivity extends Activity {
             toast("容器尚未就绪");
             return;
         }
-        List<File> roots = exportRoots();
-        List<ProjectFinder.Project> projects = ProjectFinder.scan(roots, 3, 10);
+        final List<File> roots = exportRoots();
+        // Scanning walks real directory trees: keep it off the UI thread or a big
+        // repo under /root can freeze the app for several seconds.
+        overlay.setOnClickListener(null);
+        overlay.setText("正在扫描容器…");
+        overlay.setVisibility(View.VISIBLE);
+        new Thread(() -> {
+            final List<ProjectFinder.Project> projects = ProjectFinder.scan(roots, 3, 10);
+            ui.post(() -> {
+                overlay.setVisibility(View.GONE);
+                showExportMenu(projects, roots);
+            });
+        }, "oc-scan").start();
+    }
 
+    private void showExportMenu(final List<ProjectFinder.Project> projects, final List<File> roots) {
         List<String> labels = new ArrayList<>();
         List<Integer> actions = new ArrayList<>();
         if (!projects.isEmpty()) {
@@ -1253,7 +1266,19 @@ public class MainActivity extends Activity {
 
     /** Newest files anywhere in the container — shows where the AI actually wrote. */
     private void showRecentFiles(final List<File> roots) {
-        final List<File> files = ProjectFinder.recentFiles(roots, 4, 25);
+        overlay.setOnClickListener(null);
+        overlay.setText("正在查找最近修改的文件…");
+        overlay.setVisibility(View.VISIBLE);
+        new Thread(() -> {
+            final List<File> files = ProjectFinder.recentFiles(roots, 4, 25);
+            ui.post(() -> {
+                overlay.setVisibility(View.GONE);
+                showRecentFilesList(files);
+            });
+        }, "oc-recent").start();
+    }
+
+    private void showRecentFilesList(final List<File> files) {
         if (files.isEmpty()) {
             new AlertDialog.Builder(this)
                     .setTitle("没找到任何文件")
@@ -1403,7 +1428,23 @@ public class MainActivity extends Activity {
         return p;
     }
 
-    private void startZipExport(File dir) {
+    private void startZipExport(final File dir) {
+        // Whole-home zips drag in session databases and caches: ask first.
+        if (dir.equals(container.homeDir())) {
+            new AlertDialog.Builder(this)
+                    .setTitle("打包整个 /root？")
+                    .setMessage("这里包含所有项目，也包含 opencode 的会话记录、"
+                            + "登录态与缓存（.local、.cache），体积可能很大。\n\n"
+                            + "只想取某个项目的话，先进入该文件夹再打包更合适。")
+                    .setPositiveButton("仍要打包", (d, w) -> doStartZipExport(dir))
+                    .setNegativeButton("返回", null)
+                    .show();
+            return;
+        }
+        doStartZipExport(dir);
+    }
+
+    private void doStartZipExport(File dir) {
         zipSource = dir;
         zipBaseName = dir.equals(container.shareDir()) ? "sdcard"
                 : dir.equals(container.homeDir()) ? "root"
@@ -1708,13 +1749,22 @@ public class MainActivity extends Activity {
                     if (v.isEmpty()) throw new IllegalArgumentException("没有输入内容");
                     OcConfig.setApiKey(root, p.id, v);
                     if (!saveConfig(root)) return;
-                    boolean auto = false;
                     if (OcConfig.model(root).isEmpty() && p.hintModel != null) {
-                        OcConfig.setModel(root, p.hintModel);
-                        if (saveConfig(root)) auto = true;
+                        // Never write a model silently: a wrong id would make the
+                        // first launch fail with "model not found".
+                        new AlertDialog.Builder(this)
+                                .setTitle("顺便设个默认模型？")
+                                .setMessage("当前没有默认模型。\n\n推荐：" + p.hintModel
+                                        + "\n\n设置后写入 config，之后可在「默认模型」里随时改。")
+                                .setPositiveButton("设置", (dd, ww) -> {
+                                    OcConfig.setModel(root, p.hintModel);
+                                    if (saveConfig(root)) afterConfigSaved();
+                                })
+                                .setNegativeButton("以后再说", (dd, ww) -> afterConfigSaved())
+                                .show();
+                    } else {
+                        afterConfigSaved();
                     }
-                    afterConfigSaved();
-                    if (auto) toast("已同时把默认模型设为 " + p.hintModel);
                 });
     }
 
@@ -1801,8 +1851,20 @@ public class MainActivity extends Activity {
     }
 
     private void editProjectAgents() {
-        final List<ProjectFinder.Project> projects =
-                ProjectFinder.scan(container.homeDir(), 3, 20);
+        overlay.setOnClickListener(null);
+        overlay.setText("正在扫描项目…");
+        overlay.setVisibility(View.VISIBLE);
+        new Thread(() -> {
+            final List<ProjectFinder.Project> projects =
+                    ProjectFinder.scan(container.homeDir(), 3, 20);
+            ui.post(() -> {
+                overlay.setVisibility(View.GONE);
+                pickProjectForAgents(projects);
+            });
+        }, "oc-agents").start();
+    }
+
+    private void pickProjectForAgents(final List<ProjectFinder.Project> projects) {
         if (projects.isEmpty()) {
             toast("没找到项目目录，先在 /root 下建一个");
             return;
