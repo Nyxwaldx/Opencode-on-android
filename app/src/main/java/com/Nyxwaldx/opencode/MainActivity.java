@@ -42,6 +42,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 public class MainActivity extends Activity {
@@ -105,9 +106,9 @@ public class MainActivity extends Activity {
         buildMacroBar();
 
         btnFiles = findViewById(R.id.btnFiles);
-        btnFiles.setOnClickListener(v -> importFiles());
+        btnFiles.setOnClickListener(v -> showTransferMenu());
         btnFiles.setOnLongClickListener(v -> {
-            showExportDialog();
+            showExportRoots();
             return true;
         });
         findViewById(R.id.btnKb).setOnClickListener(v -> showKeyboard());
@@ -1001,9 +1002,33 @@ public class MainActivity extends Activity {
 
     private static final int REQ_IMPORT = 1001;
     private static final int REQ_EXPORT = 1002;
+    private static final int REQ_EXPORT_ZIP = 1003;
 
     /** The file picked in /sdcard that we are about to write to the tablet. */
     private File exportSource;
+
+    /** Directory being zipped, and the name it should get on the tablet. */
+    private File zipSource;
+    private String zipBaseName;
+    private volatile boolean zipCancel;
+
+    /**
+     * Single tap on ⇄ shows both directions; long press jumps straight to export.
+     * Long-press-only made the export side practically undiscoverable.
+     */
+    private void showTransferMenu() {
+        new AlertDialog.Builder(this)
+                .setTitle("文件互传")
+                .setItems(new String[]{
+                        "导入：平板 → 容器 /sdcard",
+                        "导出：容器 → 平板（文件或整个项目）"
+                }, (d, w) -> {
+                    if (w == 0) importFiles();
+                    else showExportRoots();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
 
     /**
      * Pick one or more files from the tablet's storage and copy them into the
@@ -1045,6 +1070,12 @@ public class MainActivity extends Activity {
             File src = exportSource;
             exportSource = null;
             if (src != null) writeToTablet(src, data.getData());
+        } else if (req == REQ_EXPORT_ZIP && data.getData() != null) {
+            File dir = zipSource;
+            String base = zipBaseName;
+            zipSource = null;
+            zipBaseName = null;
+            if (dir != null) writeZipToTablet(dir, base == null ? dir.getName() : base, data.getData());
         }
     }
 
@@ -1162,37 +1193,146 @@ public class MainActivity extends Activity {
         return String.format(java.util.Locale.US, "%.2f GB", bytes / 1073741824.0);
     }
 
-    /** Long press: pick a file from the container and save it to the tablet. */
-    private void showExportDialog() {
+    /** Pick which container root to browse. Projects usually live under /root. */
+    private void showExportRoots() {
         if (container == null) {
             toast("容器尚未就绪");
             return;
         }
-        File dir = container.shareDir();
-        File[] all = dir.listFiles();
-        final List<File> files = new ArrayList<>();
-        if (all != null) {
-            for (File f : all) if (f.isFile()) files.add(f);
-        }
-        if (files.isEmpty()) {
-            new AlertDialog.Builder(this)
-                    .setTitle("容器内没有文件")
-                    .setMessage("点 ⇄ 从平板导入文件，它们会出现在容器内 /sdcard/。\n"
-                            + "也可以让 opencode 把生成的文件写到 /sdcard/，再长按 ⇄ 导出到平板。")
-                    .setPositiveButton("好", null)
-                    .show();
-            return;
-        }
-        files.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
-        String[] items = new String[files.size()];
-        for (int i = 0; i < files.size(); i++) {
-            items[i] = files.get(i).getName() + "   (" + human(files.get(i).length()) + ")";
-        }
         new AlertDialog.Builder(this)
-                .setTitle("导出到平板")
-                .setItems(items, (d, w) -> startExport(files.get(w)))
+                .setTitle("从容器导出")
+                .setItems(new String[]{
+                        "/sdcard     导入的文件、opencode 输出的文件",
+                        "/root       项目目录、配置与会话"
+                }, (d, w) -> showExportBrowser(w == 0 ? container.shareDir() : container.homeDir()))
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /** Directory browser: tap a folder to enter, tap a file to export it. */
+    private void showExportBrowser(final File dir) {
+        if (dir == null || !dir.isDirectory() || !dir.canRead()) {
+            toast("无法读取该目录");
+            return;
+        }
+        File[] all = dir.listFiles();
+        List<File> dirs = new ArrayList<>();
+        List<File> files = new ArrayList<>();
+        if (all != null) {
+            Arrays.sort(all);
+            for (File f : all) {
+                if (f.getName().startsWith(".")) continue;   // .git 之类不列出来，减少干扰
+                if (f.isDirectory()) dirs.add(f);
+                else if (f.isFile()) files.add(f);
+            }
+        }
+
+        List<String> labels = new ArrayList<>();
+        List<Object> targets = new ArrayList<>();
+
+        labels.add("⬇  打包整个文件夹（ZIP）");
+        targets.add("ZIP");
+
+        boolean atRoot = dir.equals(container.shareDir()) || dir.equals(container.homeDir());
+        if (!atRoot && dir.getParentFile() != null) {
+            labels.add("↩  返回上级");
+            targets.add("UP");
+        }
+        for (File d : dirs) {
+            labels.add("📁  " + d.getName());
+            targets.add(d);
+        }
+        for (File f : files) {
+            labels.add("📄  " + f.getName() + "    " + human(f.length()));
+            targets.add(f);
+        }
+        if (dirs.isEmpty() && files.isEmpty()) {
+            labels.add("（空文件夹）");
+            targets.add("NONE");
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("导出 · " + containerPath(dir))
+                .setItems(labels.toArray(new String[0]), (dlg, w) -> {
+                    Object t = targets.get(w);
+                    if ("ZIP".equals(t)) startZipExport(dir);
+                    else if ("UP".equals(t)) showExportBrowser(dir.getParentFile());
+                    else if ("NONE".equals(t)) { }
+                    else {
+                        File f = (File) t;
+                        if (f.isDirectory()) showExportBrowser(f);
+                        else startExport(f);
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private String containerPath(File f) {
+        String p = f.getAbsolutePath();
+        String share = container.shareDir().getAbsolutePath();
+        String home = container.homeDir().getAbsolutePath();
+        if (p.equals(share)) return "/sdcard";
+        if (p.startsWith(share + File.separator)) return "/sdcard/" + p.substring(share.length() + 1);
+        if (p.equals(home)) return "/root";
+        if (p.startsWith(home + File.separator)) return "/root/" + p.substring(home.length() + 1);
+        return p;
+    }
+
+    private void startZipExport(File dir) {
+        zipSource = dir;
+        zipBaseName = dir.equals(container.shareDir()) ? "sdcard"
+                : dir.equals(container.homeDir()) ? "root" : dir.getName();
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/zip");
+        i.putExtra(Intent.EXTRA_TITLE, zipBaseName + ".zip");
+        try {
+            startActivityForResult(i, REQ_EXPORT_ZIP);
+        } catch (Exception e) {
+            toast("没有可用的保存位置");
+        }
+    }
+
+    /** Streams the folder straight into a zip at the picked URI — no temp copy. */
+    private void writeZipToTablet(final File dir, final String base, final Uri dst) {
+        zipCancel = false;
+        overlay.setOnClickListener(v -> {
+            zipCancel = true;
+            overlay.setText("正在取消…");
+        });
+        overlay.setVisibility(View.VISIBLE);
+        overlay.setText("正在打包 " + containerPath(dir) + "…\n\n0 个文件");
+        new Thread(() -> {
+            ZipPacker.Result res = null;
+            String err = null;
+            try (OutputStream os = getContentResolver().openOutputStream(dst)) {
+                if (os == null) throw new IOException("无法创建文件");
+                res = ZipPacker.pack(dir, base, os,
+                        (n, b) -> ui.post(() ->
+                                overlay.setText("正在打包…\n\n" + n + " 个文件 · " + human(b))),
+                        () -> zipCancel);
+            } catch (Exception e) {
+                err = zipCancel ? "已取消" : e.getMessage();
+            }
+            final String ferr = err;
+            final int n = res == null ? 0 : res.files;
+            final long b = res == null ? 0 : res.bytes;
+            ui.post(() -> {
+                overlay.setOnClickListener(null);
+                overlay.setVisibility(View.GONE);
+                if (ferr == null) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("导出完成")
+                            .setMessage("已打包 " + n + " 个文件（" + human(b) + "）\n\n"
+                                    + "在平板的文件管理器里解压 " + base + ".zip，就能看到完整的项目结构。")
+                            .setPositiveButton("好", null)
+                            .show();
+                } else {
+                    toast("导出失败：" + ferr);
+                }
+            });
+        }, "oc-zip").start();
     }
 
     private void startExport(File f) {
