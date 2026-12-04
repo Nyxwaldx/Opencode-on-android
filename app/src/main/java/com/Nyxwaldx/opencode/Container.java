@@ -4,6 +4,10 @@ import android.content.Context;
 import android.content.res.AssetManager;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 import android.util.Base64;
 import android.util.Log;
 
@@ -134,7 +138,9 @@ public final class Container {
                 TarGz.extractAsset(in, rootfs, done -> {
                     if (done - last[0] > (2L << 20)) {
                         last[0] = done;
-                        l.onStatus("展开 Alpine rootfs… " + (done >> 20) + " MB", 14);
+                        // rootfs expands to ~16 MB; creep 14% -> 24% by bytes.
+                        int pct = 14 + (int) Math.min(10, (done >> 20) / 2);
+                        l.onStatus("展开 Alpine rootfs… " + (done >> 20) + " MB", pct);
                     }
                 });
             }
@@ -459,6 +465,11 @@ public final class Container {
     }
 
     public void stop() {
+        stop(5000);
+    }
+
+    /** Same as {@link #stop()}, but gives proot at most {@code waitMs} to exit. */
+    public void stop(long waitMs) {
         running = false;
         try {
             if (stdin != null) {
@@ -470,7 +481,7 @@ public final class Container {
         Process p = proc;
         if (p != null) {
             try {
-                if (!p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                if (!p.waitFor(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                     p.destroyForcibly();
                 }
             } catch (InterruptedException ignored) {
@@ -500,22 +511,85 @@ public final class Container {
         }
     }
 
+    /**
+     * Deletes a tree. Uses {@code lstat} so symlinks are removed, not followed:
+     * the Alpine rootfs is mostly absolute symlinks (/bin/busybox) that would
+     * otherwise be treated as "missing" and left behind, or worse, resolved
+     * against the host when the target happens to exist.
+     */
     public static void deleteTree(File f) {
-        if (f == null || !f.exists()) return;
-        File[] kids = f.listFiles();
-        if (kids != null) {
-            for (File k : kids) deleteTree(k);
+        deleteTree(f, null, 0, null, null, null);
+    }
+
+    private static void deleteTree(File f, long[] done, long total, Listener l,
+                                   String label, long[] lastReport) {
+        if (f == null) return;
+        boolean dir;
+        try {
+            StructStat st = Os.lstat(f.getAbsolutePath());
+            dir = OsConstants.S_ISDIR(st.st_mode);
+        } catch (ErrnoException e) {
+            return;                       // already gone
+        }
+        if (dir) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) deleteTree(k, done, total, l, label, lastReport);
+            }
         }
         //noinspection ResultOfMethodCallIgnored
         f.delete();
+        if (done != null) {
+            done[0]++;
+            long now = System.currentTimeMillis();
+            if (l != null && now - lastReport[0] > 120) {
+                lastReport[0] = now;
+                l.onStatus(label + "（" + done[0] + " / " + total + " 项）", -1);
+            }
+        }
     }
 
-    /** Full reset: wipes rootfs and home, keeps the app itself. */
-    public void factoryReset(Listener l) throws IOException {
-        stop();
-        deleteTree(rootfs);
-        deleteTree(home);
-        deleteTree(new File(bin, "opencode"));
+    private static long countTree(File f) {
+        if (f == null) return 0;
+        boolean dir;
+        try {
+            StructStat st = Os.lstat(f.getAbsolutePath());
+            dir = OsConstants.S_ISDIR(st.st_mode);
+        } catch (ErrnoException e) {
+            return 0;
+        }
+        long n = 1;
+        if (dir) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) n += countTree(k);
+        }
+        return n;
+    }
+
+    /**
+     * Resets the container.
+     *
+     * @param wipeRootfs reinstall the Alpine system (slow-ish); otherwise only
+     *                   the user's /root is cleared
+     * @param wipeEngine also drop the 245 MB opencode binary and unpack it
+     *                   again — only useful when the engine itself is broken
+     */
+    public void factoryReset(Listener l, boolean wipeRootfs, boolean wipeEngine) throws IOException {
+        if (!wipeRootfs) {
+            // Clearing /root only: nothing on the system side changes, so skip
+            // the whole unpack path (this is what makes "quick reset" instant).
+            long total = Math.max(1, countTree(home));
+            deleteTree(home, new long[]{0}, total, l, "正在清空 /root…", new long[]{0});
+            home.mkdirs();
+            l.onStatus("就绪", 100);
+            return;
+        }
+        long total = countTree(rootfs) + countTree(home);
+        long[] done = {0};
+        long[] last = {0};
+        deleteTree(rootfs, done, total, l, "正在删除系统文件…", last);
+        deleteTree(home, done, total, l, "正在删除系统文件…", last);
+        if (wipeEngine) deleteTree(new File(bin, "opencode"));
         prepare(l);
     }
 }

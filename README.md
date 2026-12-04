@@ -2,7 +2,7 @@
 
 把 **CLI 版 OpenCode** 装进一个自带 Linux 环境的安卓 App。免 root、离线可用，支持**多标签页并行任务**，并把 OpenCode 依赖的 `Ctrl+X` leader 组合键做成屏幕上的**一键快捷键**——手机软键盘打不出来的组合，点一下就行。
 
-- 交付物：`OpenCodeContainer-1.7.0.apk`（131 MB，已签名，versionCode 10，可直接安装）
+- 交付物：`OpenCodeContainer-1.7.1.apk`（131 MB，已签名，versionCode 11，可直接安装）
 - 源码：本目录（Android Studio 工程 + 无 Gradle 的命令行构建脚本）
 - 容器内 OpenCode 版本：**2.4.4**（arm64 musl 单文件，已内置，无需联网安装）
 
@@ -33,7 +33,7 @@ OpenCode 是 TUI 程序，日常操作大量依赖组合键：
 
 **要求**：Android 7.0+（minSdk 24），**arm64** 设备，约 400 MB 可用空间。
 
-1. 安装 `OpenCodeContainer-1.7.0.apk`（需允许"未知来源"）。
+1. 安装 `OpenCodeContainer-1.7.1.apk`（需允许"未知来源"）。
 2. 首次启动会自动解压运行时：Alpine rootfs（6 MB）+ OpenCode 引擎（245 MB）。进度显示在屏幕上，一般 1–2 分钟，**只需一次**。
 3. 进入终端后：
 
@@ -235,7 +235,7 @@ tmp/s1/    每个标签一份：proot/ = PROOT_TMP_DIR，guest/ = 绑定到 /tmp
 export ANDROID_SDK_ROOT=/path/to/android-sdk   # 需 build-tools;34.0.0 + platforms;android-34
 bash tools/fetch_engine.sh 2.4.4               # 从 GitHub Releases 下载引擎（约 123 MB）
 bash tools/build_apk.sh
-# 产物：./OpenCodeContainer-1.7.0.apk
+# 产物：./OpenCodeContainer-1.7.1.apk
 ```
 
 > 源码压缩包里**不含** 123 MB 的 `opencode.gz`（超资料库上传上限，也没必要重复存）。首次构建前跑一次 `fetch_engine.sh` 即可；换版本就传版本号。
@@ -293,5 +293,6 @@ oc-update            # 查询 GitHub Releases，比较版本，下载并替换
 ## 七、说明
 
 - 本 App 不含 root 提权，不改系统分区；proot 是**用户态路径重定向**，不是安全沙箱，容器内程序仍以 App 的 uid 运行。
-- API Key 等凭据保存在容器内 `/root/.local/share/opencode/`，随 App 数据一同清除（菜单"重置容器"会删除全部数据）。
+- API Key 等凭据保存在容器内 `/root/.local/share/opencode/`，随 App 数据一同清除（菜单「重置容器」会删除全部数据）。
+- 重置分三档，按需选择：**清空 /root**（秒级，保留系统与已装软件）、**重装系统**（保留 245 MB 的 OpenCode 引擎）、**彻底重装**（连引擎一起重解）；删除阶段会显示实时项数，不会看起来像卡死。
 - APK 使用自签名调试证书，仅适合自用/内部分发；上架应用商店需替换签名并满足各商店的 targetSdk 要求。

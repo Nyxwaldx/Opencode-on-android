@@ -160,7 +160,10 @@ public final class TarGz {
                     if (realSize > 0) {
                         try (FileOutputStream fos = new FileOutputStream(out)) {
                             copyBytes(gz, fos, realSize);
-                            fos.getFD().sync();
+                            // fsync only the few large payloads: doing it for
+                            // every file costs hundreds of ms each on eMMC and
+                            // dominated the unpack time.
+                            if (realSize >= (1L << 20)) fos.getFD().sync();
                         }
                     } else {
                         writeEmpty(out);

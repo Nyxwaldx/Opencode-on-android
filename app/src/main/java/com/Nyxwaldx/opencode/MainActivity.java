@@ -297,15 +297,6 @@ public class MainActivity extends Activity {
         if (tabBar != null) tabBar.removeAllViews();
     }
 
-    private void stopAll() {
-        for (Session s : new ArrayList<>(sessions)) {
-            try {
-                s.container.stop();
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
     private void cycleTab(int delta) {
         if (sessions.size() < 2 || active == null) return;
         int idx = sessions.indexOf(active);
@@ -455,7 +446,7 @@ public class MainActivity extends Activity {
                 ui.post(() -> {
                     if (s != active) return;
                     overlay.setVisibility(View.VISIBLE);
-                    overlay.setText(text + "\n\n" + percent + "%");
+                    overlay.setText(statusText(text, percent));
                 });
             }
 
@@ -509,7 +500,8 @@ public class MainActivity extends Activity {
                 if (active != null) activate(active);
                 toast("已停止全部会话");
                 // Killing proot can take a moment; never block the UI thread.
-                new Thread(MainActivity.this::stopAll, "oc-stop-all").start();
+                final List<Session> copy = new ArrayList<>(sessions);
+                new Thread(() -> stopAllParallel(copy, 4000), "oc-stop-all").start();
             }
         };
         IntentFilter f = new IntentFilter(OcKeepAliveService.ACTION_STOP_ALL);
@@ -580,22 +572,9 @@ public class MainActivity extends Activity {
             }
             stopAllReceiver = null;
         }
-        // Killing proot can take seconds per tab; bound the wait so the main
-        // thread is never stuck long enough to trip an ANR watchdog.
-        final List<Session> copy = new ArrayList<>(sessions);
-        Thread t = new Thread(() -> {
-            for (Session s : copy) {
-                try {
-                    s.container.stop();
-                } catch (Exception ignored) {
-                }
-            }
-        }, "oc-destroy");
-        t.start();
-        try {
-            t.join(1500);
-        } catch (InterruptedException ignored) {
-        }
+        // Killing proot can take seconds per tab; do them together and bound
+        // the wait so the main thread never trips an ANR watchdog.
+        stopAllParallel(1200);
         super.onDestroy();
     }
 
@@ -1005,7 +984,7 @@ public class MainActivity extends Activity {
                 "字号 −",
                 "管理快捷键…",
                 "重置快捷键为默认",
-                "重置容器（清空 rootfs 与 home）",
+                "重置容器…（清空 /root / 重装系统）",
                 "诊断信息",
                 "检查 OpenCode 更新…",
                 "⚙ 配置中心：API Key / AGENTS.md / 模型",
@@ -1107,51 +1086,120 @@ public class MainActivity extends Activity {
     }
 
     private void confirmReset() {
+        final String[] modes = {
+                "① 清空 /root（最快，保留系统与已装软件）",
+                "② 重装系统（保留 OpenCode 引擎，约 10–30 秒）",
+                "③ 彻底重装（连引擎一起重解，最慢）"
+        };
         new AlertDialog.Builder(this)
-                .setTitle("重置容器？")
-                .setMessage("将删除 rootfs 与 /root 下的所有文件（包括代码与登录凭据），并重新解压。\n\n"
-                        + "所有标签页都会被关闭。")
-                .setPositiveButton("重置", (d, w) -> new Thread(() -> {
-                    try {
-                        for (Session s : new ArrayList<>(sessions)) s.container.stop();
-                        ui.post(() -> {
-                            overlay.setVisibility(View.VISIBLE);
-                            overlay.setText("正在重置容器…");
-                        });
-                        Container c = active != null ? active.container
-                                : new Container(MainActivity.this, "reset");
-                        c.factoryReset(new Container.Listener() {
-                            @Override
-                            public void onStatus(String text, int percent) {
-                                ui.post(() -> {
-                                    overlay.setVisibility(View.VISIBLE);
-                                    overlay.setText(text + "\n\n" + percent + "%");
-                                });
-                            }
-
-                            @Override
-                            public void onOutput(byte[] data) {
-                            }
-
-                            @Override
-                            public void onExit(int code) {
-                            }
-
-                            @Override
-                            public void onLog(String msg) {
-                            }
-                        });
-                        ui.post(() -> {
-                            overlay.setVisibility(View.GONE);
-                            closeAllTabs();
-                            newTab();
-                        });
-                    } catch (Exception e) {
-                        ui.post(() -> toast("重置失败：" + e.getMessage()));
+                .setTitle("重置容器")
+                .setItems(modes, (d, which) -> {
+                    if (which == 0) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("清空 /root？")
+                                .setMessage("将删除 /root 下的全部文件（代码、登录凭据、会话记录、AGENTS.md）。\n\n"
+                                        + "系统本身与已装的软件包不受影响，几秒内完成。\n所有标签页都会被关闭。")
+                                .setPositiveButton("清空", (dd, ww) -> doReset(0))
+                                .setNegativeButton("取消", null)
+                                .show();
+                    } else {
+                        new AlertDialog.Builder(this)
+                                .setTitle(which == 2 ? "彻底重装？" : "重装系统？")
+                                .setMessage("将删除 rootfs 与 /root 下的所有文件（包括代码与登录凭据）。\n\n"
+                                        + (which == 2
+                                        ? "连 245 MB 的 OpenCode 引擎也会重新解压，通常需要 1 分钟以上。"
+                                        : "保留已经解压好的 OpenCode 引擎，只重装 Alpine 系统，通常 10–30 秒。")
+                                        + "\n\n所有标签页都会被关闭。")
+                                .setPositiveButton("重装", (dd, ww) -> doReset(which))
+                                .setNegativeButton("取消", null)
+                                .show();
                     }
-                }, "oc-reset").start())
+                })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /** mode: 0 = 只清 /root, 1 = 重装系统, 2 = 重装系统 + 引擎. */
+    private void doReset(final int mode) {
+        new Thread(() -> {
+            ui.post(() -> {
+                overlay.setVisibility(View.VISIBLE);
+                overlay.setOnClickListener(null);
+                overlay.setText("正在停止所有会话…");
+            });
+            // All tabs stop in parallel; worst case ~4 s instead of 5 s x tabs.
+            stopAllParallel(4000);
+            try {
+                Container c = active != null ? active.container
+                        : new Container(MainActivity.this, "reset");
+                c.factoryReset(new Container.Listener() {
+                    @Override
+                    public void onStatus(String text, int percent) {
+                        ui.post(() -> {
+                            overlay.setVisibility(View.VISIBLE);
+                            overlay.setOnClickListener(null);
+                            overlay.setText(statusText(text, percent));
+                        });
+                    }
+
+                    @Override
+                    public void onOutput(byte[] data) {
+                    }
+
+                    @Override
+                    public void onExit(int code) {
+                    }
+
+                    @Override
+                    public void onLog(String msg) {
+                    }
+                }, mode >= 1, mode == 2);
+                ui.post(() -> {
+                    overlay.setVisibility(View.GONE);
+                    closeAllTabs();
+                    newTab();
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    overlay.setVisibility(View.GONE);
+                    toast("重置失败：" + e.getMessage());
+                });
+            }
+        }, "oc-reset").start();
+    }
+
+    /** Stops every tab at the same time, bounded by an overall deadline. */
+    private void stopAllParallel(final long timeoutMs) {
+        stopAllParallel(new ArrayList<>(sessions), timeoutMs);
+    }
+
+    private void stopAllParallel(List<Session> copy, final long timeoutMs) {
+        List<Thread> threads = new ArrayList<>(copy.size());
+        for (final Session s : copy) {
+            Thread t = new Thread(() -> {
+                try {
+                    s.container.stop(timeoutMs);
+                } catch (Exception ignored) {
+                }
+            }, "oc-stop-" + s.id);
+            t.start();
+            threads.add(t);
+        }
+        long deadline = System.currentTimeMillis() + timeoutMs + 500;
+        for (Thread t : threads) {
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 0) break;
+            try {
+                t.join(left);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+        }
+    }
+
+    /** -1 means "indeterminate": show the text without a bogus percentage. */
+    private String statusText(String text, int percent) {
+        return percent < 0 ? text : text + "\n\n" + percent + "%";
     }
 
     // ---------------------------------------------------------- file transfer
@@ -1723,7 +1771,7 @@ public class MainActivity extends Activity {
         overlay.setText("正在升级 OpenCode…\n\n准备中");
         new Thread(() -> {
             try {
-                stopAll();
+                stopAllParallel(4000);
                 updating = true;
                 Updater.install(version, url,
                         new java.io.File(getFilesDir(), "bin"),
