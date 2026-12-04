@@ -1194,48 +1194,100 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Export entry point. Projects are detected first so that "give me the thing
-     * the AI just built" is one tap, not a walk down an unknown directory tree.
+     * Export entry point. Everything under /root, /sdcard and the current tab's
+     * /tmp is scanned, because the AI may have written its output to any of them
+     * and a folder without a project marker still has to be reachable.
      */
     private void showExportRoots() {
         if (container == null) {
             toast("容器尚未就绪");
             return;
         }
-        List<ProjectFinder.Project> projects =
-                ProjectFinder.scan(container.homeDir(), 3, 8);
+        List<File> roots = exportRoots();
+        List<ProjectFinder.Project> projects = ProjectFinder.scan(roots, 3, 10);
 
         List<String> labels = new ArrayList<>();
         List<Integer> actions = new ArrayList<>();
         if (!projects.isEmpty()) {
-            labels.add("📦  最近的项目（" + projects.size() + " 个，一键打包）");
+            labels.add("📦  最近的项目与文件夹（" + projects.size() + " 个）");
             actions.add(0);
         }
-        labels.add("📂  浏览 /sdcard     导入的文件、opencode 输出");
+        labels.add("🕒  最近修改的文件     不确定在哪就用这个");
         actions.add(1);
-        labels.add("📂  浏览 /root       全部目录，可逐层进入");
+        labels.add("📂  浏览 /root          主目录");
         actions.add(2);
+        labels.add("📂  浏览 /sdcard        导入的文件、AI 输出");
+        actions.add(3);
+        labels.add("📂  浏览 /tmp           当前标签的临时目录");
+        actions.add(4);
 
         new AlertDialog.Builder(this)
                 .setTitle("从容器导出")
                 .setItems(labels.toArray(new String[0]), (d, w) -> {
                     int a = actions.get(w);
-                    if (a == 0) showProjectList(projects);
-                    else if (a == 1) showExportBrowser(container.shareDir());
-                    else showExportBrowser(container.homeDir());
+                    if (a == 0) showProjectList(projects, roots);
+                    else if (a == 1) showRecentFiles(roots);
+                    else if (a == 2) showExportBrowser(container.homeDir());
+                    else if (a == 3) showExportBrowser(container.shareDir());
+                    else showExportBrowser(container.guestTmpDir());
                 })
                 .setNegativeButton("取消", null)
                 .show();
     }
 
+    private List<File> exportRoots() {
+        List<File> roots = new ArrayList<>();
+        roots.add(container.homeDir());
+        roots.add(container.shareDir());
+        File t = container.guestTmpDir();
+        if (t != null) roots.add(t);
+        return roots;
+    }
+
+    /** Newest files anywhere in the container — shows where the AI actually wrote. */
+    private void showRecentFiles(final List<File> roots) {
+        final List<File> files = ProjectFinder.recentFiles(roots, 4, 25);
+        if (files.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("没找到任何文件")
+                    .setMessage("容器里还没有可导出的文件。\n\n"
+                            + "让 AI 在容器里创建文件后（比如 /root 下），再回到这里。\n"
+                            + "注意：/tmp 里的东西关掉标签页就没了，重要文件请让 AI 写到 /root 或 /sdcard。")
+                    .setPositiveButton("好", null)
+                    .show();
+            return;
+        }
+        String[] items = new String[files.size()];
+        for (int i = 0; i < files.size(); i++) {
+            File f = files.get(i);
+            items[i] = f.getName() + "    " + human(f.length()) + " · " + ago(f.lastModified())
+                    + "\n" + containerPath(f.getParentFile());
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("最近修改的文件")
+                .setItems(items, (d, w) -> {
+                    final File f = files.get(w);
+                    new AlertDialog.Builder(this)
+                            .setTitle(f.getName())
+                            .setMessage(containerPath(f) + "\n\n" + human(f.length()))
+                            .setPositiveButton("⬇ 导出这个文件", (dd, ww) -> startExport(f))
+                            .setNeutralButton("打开所在文件夹", (dd, ww) -> showExportBrowser(f.getParentFile()))
+                            .setNegativeButton("取消", null)
+                            .show();
+                })
+                .setNegativeButton("返回", (d, w) -> showExportRoots())
+                .show();
+    }
+
     /** Lists detected projects; tap one to zip it or dig into it. */
-    private void showProjectList(final List<ProjectFinder.Project> projects) {
+    private void showProjectList(final List<ProjectFinder.Project> projects, final List<File> roots) {
         final String[] items = new String[projects.size()];
         for (int i = 0; i < projects.size(); i++) {
             ProjectFinder.Project p = projects.get(i);
-            items[i] = p.dir.getName()
-                    + "    " + p.files + " 个文件 · " + human(p.bytes)
-                    + " · " + ago(p.modified);
+            String kind = p.hasMarker() ? p.marker : "文件夹";
+            items[i] = p.dir.getName() + "    [" + kind + "]\n"
+                    + p.files + " 个文件 · " + human(p.bytes) + " · " + ago(p.modified)
+                    + "    " + containerPath(p.dir);
         }
         new AlertDialog.Builder(this)
                 .setTitle("选择要导出的项目")
@@ -1245,7 +1297,8 @@ public class MainActivity extends Activity {
                             .setTitle(p.dir.getName())
                             .setMessage(containerPath(p.dir)
                                     + "\n\n" + p.files + " 个文件 · " + human(p.bytes)
-                                    + "\n最近修改 " + ago(p.modified))
+                                    + "\n最近修改 " + ago(p.modified)
+                                    + "\n\n打包成 ZIP 后解压即完整目录，.git 也在里面。")
                             .setPositiveButton("⬇ 打包为 ZIP", (dd, ww) -> startZipExport(p.dir))
                             .setNeutralButton("浏览文件", (dd, ww) -> showExportBrowser(p.dir))
                             .setNegativeButton("取消", null)
@@ -1290,7 +1343,8 @@ public class MainActivity extends Activity {
         labels.add("⬇  打包整个文件夹（ZIP）");
         targets.add("ZIP");
 
-        boolean atRoot = dir.equals(container.shareDir()) || dir.equals(container.homeDir());
+        boolean atRoot = dir.equals(container.shareDir()) || dir.equals(container.homeDir())
+                || dir.equals(container.guestTmpDir());
         if (!atRoot && dir.getParentFile() != null) {
             labels.add("↩  返回上级");
             targets.add("UP");
@@ -1327,6 +1381,12 @@ public class MainActivity extends Activity {
 
     private String containerPath(File f) {
         String p = f.getAbsolutePath();
+        File tmp = container.guestTmpDir();
+        if (tmp != null) {
+            String tp = tmp.getAbsolutePath();
+            if (p.equals(tp)) return "/tmp";
+            if (p.startsWith(tp + File.separator)) return "/tmp/" + p.substring(tp.length() + 1);
+        }
         String share = container.shareDir().getAbsolutePath();
         String home = container.homeDir().getAbsolutePath();
         if (p.equals(share)) return "/sdcard";
@@ -1339,7 +1399,8 @@ public class MainActivity extends Activity {
     private void startZipExport(File dir) {
         zipSource = dir;
         zipBaseName = dir.equals(container.shareDir()) ? "sdcard"
-                : dir.equals(container.homeDir()) ? "root" : dir.getName();
+                : dir.equals(container.homeDir()) ? "root"
+                : dir.equals(container.guestTmpDir()) ? "tmp" : dir.getName();
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("application/zip");

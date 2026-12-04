@@ -2,7 +2,7 @@
 
 把 **CLI 版 OpenCode** 装进一个自带 Linux 环境的安卓 App。免 root、离线可用，支持**多标签页并行任务**，并把 OpenCode 依赖的 `Ctrl+X` leader 组合键做成屏幕上的**一键快捷键**——手机软键盘打不出来的组合，点一下就行。
 
-- 交付物：`OpenCodeContainer-1.4.apk`（131 MB，已签名，versionCode 5，可直接安装）
+- 交付物：`OpenCodeContainer-1.5.apk`（131 MB，已签名，versionCode 6，可直接安装）
 - 源码：本目录（Android Studio 工程 + 无 Gradle 的命令行构建脚本）
 - 容器内 OpenCode 版本：**2.4.4**（arm64 musl 单文件，已内置，无需联网安装）
 
@@ -33,7 +33,7 @@ OpenCode 是 TUI 程序，日常操作大量依赖组合键：
 
 **要求**：Android 7.0+（minSdk 24），**arm64** 设备，约 400 MB 可用空间。
 
-1. 安装 `OpenCodeContainer-1.4.apk`（需允许"未知来源"）。
+1. 安装 `OpenCodeContainer-1.5.apk`（需允许"未知来源"）。
 2. 首次启动会自动解压运行时：Alpine rootfs（6 MB）+ OpenCode 引擎（245 MB）。进度显示在屏幕上，一般 1–2 分钟，**只需一次**。
 3. 进入终端后：
 
@@ -106,11 +106,12 @@ oc-help               # 随时查看快捷键
 | 导出 | 先列出**自动识别的项目**，也可浏览 `/sdcard`、`/root` 导出单文件或整个文件夹 |
 | 长按 `⇄` | 跳过菜单，直接进入导出 |
 
-**导出 AI 写完的项目**（1.4 新增）：
+**导出 AI 写完的项目**（1.5 改进）：
 
-- 点 `⇄` → 导出，第一项就是「📦 最近的项目」：自动扫描 `/root` 三层，凡含 `.git`、`package.json`、`pyproject.toml`、`Cargo.toml`、`go.mod`、`pom.xml`、`build.gradle`、`index.html` 等的目录都会被列出来，标明文件数、体积、最近修改时间，按时间排序。
+- 点 `⇄` → 导出，第一项就是「📦 最近的项目与文件夹」：扫描 `/root`、`/sdcard`、当前标签的 `/tmp` 三层。**只要目录里有文件就会列出来**，不要求 `.git`、`package.json` 之类的标记——AI 随手建个 `main.py` 的样例也能看到；带标记的会额外注明类型。
 - 点项目 → 「⬇ 打包为 ZIP」，选平板上保存的位置即可。边打包边写入目标文件，不占额外临时空间；`.git` 一并打包，提交历史不丢。
 - 自动跳过 `node_modules`、`.git`、`.cache`、`.local`、`venv`、`target`、`build` 等目录，不会被依赖树淹没；嵌套的子包（monorepo）也会被单独识别。
+- 实在找不到：用「🕒 最近修改的文件」，它按修改时间列出全容器最新的 25 个文件（含所在目录），可以直接导出单文件或跳到他所在文件夹。
 - 想自己翻目录也行：选「浏览 /root」逐层进入，任意文件夹都能「打包整个文件夹」。
 - ZIP 内以文件夹名作顶层目录，解压后就是完整结构；打包时跳过符号链接与设备文件，空目录会保留；进度实时显示文件数与体积，点击屏幕可取消。
 - 单个文件仍可直接导出，适合只取一个日志或产物。
@@ -195,7 +196,7 @@ tmp/s1/    每个标签一份：proot/ = PROOT_TMP_DIR，guest/ = 绑定到 /tmp
 export ANDROID_SDK_ROOT=/path/to/android-sdk   # 需 build-tools;34.0.0 + platforms;android-34
 bash tools/fetch_engine.sh 2.4.4               # 从 GitHub Releases 下载引擎（约 123 MB）
 bash tools/build_apk.sh
-# 产物：./OpenCodeContainer-1.4.apk
+# 产物：./OpenCodeContainer-1.5.apk
 ```
 
 > 源码压缩包里**不含** 123 MB 的 `opencode.gz`（超资料库上传上限，也没必要重复存）。首次构建前跑一次 `fetch_engine.sh` 即可；换版本就传版本号。

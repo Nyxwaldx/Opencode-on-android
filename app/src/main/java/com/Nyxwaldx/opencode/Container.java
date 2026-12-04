@@ -89,6 +89,11 @@ public final class Container {
         return share;
     }
 
+    /** This tab's /tmp inside the guest; wiped when the tab closes. */
+    public File guestTmpDir() {
+        return guestTmp;
+    }
+
     public boolean isPrepared() {
         return new File(rootfs, ".oc_installed").exists() && new File(bin, "opencode").exists();
     }

@@ -9,20 +9,24 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Scans the container's home for folders that look like real projects, so the
- * export screen can offer "the thing I just had the AI build" instead of making
- * the user click through an anonymous tree of directories.
+ * Finds the folders the user most likely wants to export.
  *
- * Pure Java on purpose: no Android types, so the rules can be unit-tested on a
- * desktop JVM against a fake directory tree.
+ * The first version only accepted directories carrying a project marker
+ * (.git, package.json, ...). That missed the most common case: the AI drops a
+ * handful of source files into a fresh folder and says "done", with no marker
+ * anywhere — so the folder never appeared in the export list. Any directory
+ * holding at least one real file is now a candidate; markers only add a label.
+ *
+ * Pure Java on purpose, so the rules can be tested on a desktop JVM.
  */
 public final class ProjectFinder {
 
-    /** One directory that carries a project marker. */
+    /** One exportable directory. */
     public static final class Project {
         public final File dir;
+        /** Marker found in it, or null for a plain folder. */
         public final String marker;
-        /** Newest mtime found inside, used to sort by "recently touched". */
+        /** Newest file mtime inside (0 when unknown). */
         public final long modified;
         public final int files;
         public final long bytes;
@@ -34,12 +38,13 @@ public final class ProjectFinder {
             this.files = files;
             this.bytes = bytes;
         }
+
+        public boolean hasMarker() {
+            return marker != null;
+        }
     }
 
-    /**
-     * Files whose presence means "this directory is a project root".
-     * Order matters only for which label we show.
-     */
+    /** Files whose presence labels a directory as a known project type. */
     private static final String[] MARKERS = {
             ".git",
             "package.json",
@@ -57,27 +62,31 @@ public final class ProjectFinder {
             "README.md",
     };
 
-    /** Directories that never contain the project we are looking for. */
+    /** Directories that never hold the thing we are looking for. */
     private static final Set<String> SKIP = new HashSet<>(Arrays.asList(
             "node_modules", ".git", ".svn", ".hg", ".cache", ".local", ".npm", ".bun",
             ".cargo", ".rustup", ".gradle", ".m2", ".config", ".ssh", ".venv", "venv",
             "__pycache__", "vendor", "target", "dist", "build", "out", ".next", ".nuxt",
-            "site-packages", ".Trash", "Pods", ".idea", "bin", "obj"));
+            "site-packages", ".Trash", "Pods", ".idea", "bin", "obj", "proc", "sys"));
 
-    /** How many files to look at per project before we stop counting. */
     private static final int COUNT_CAP = 5000;
 
     private ProjectFinder() {
     }
 
-    /**
-     * Walks {@code root} up to {@code maxDepth} levels and returns project roots,
-     * newest first, at most {@code limit} entries.
-     */
     public static List<Project> scan(File root, int maxDepth, int limit) {
+        List<File> one = new ArrayList<>(1);
+        one.add(root);
+        return scan(one, maxDepth, limit);
+    }
+
+    /** Scans several roots (e.g. /root and /sdcard) and returns newest first. */
+    public static List<Project> scan(List<File> roots, int maxDepth, int limit) {
         List<Project> out = new ArrayList<>();
-        if (root != null && root.isDirectory()) {
-            walk(root, 0, maxDepth, out, limit);
+        if (roots != null) {
+            for (File r : roots) {
+                if (r != null && r.isDirectory()) walk(r, 0, maxDepth, out, limit);
+            }
         }
         Collections.sort(out, (a, b) -> Long.compare(b.modified, a.modified));
         if (out.size() > limit) return new ArrayList<>(out.subList(0, limit));
@@ -85,12 +94,11 @@ public final class ProjectFinder {
     }
 
     private static void walk(File dir, int depth, int maxDepth, List<Project> out, int limit) {
-        if (depth > maxDepth || out.size() >= limit * 4) return;
+        if (depth > maxDepth || out.size() >= limit * 6) return;
 
         String marker = markerOf(dir);
-        if (marker != null) {
-            // A project root: record it, but keep walking one level anyway —
-            // monorepos keep packages nested inside.
+        int direct = directFileCount(dir);
+        if (marker != null || direct > 0) {
             Stats s = measure(dir, new int[]{0}, new long[]{0}, 0);
             out.add(new Project(dir, marker, s.modified, s.files, s.bytes));
         }
@@ -108,10 +116,20 @@ public final class ProjectFinder {
 
     private static String markerOf(File dir) {
         for (String m : MARKERS) {
-            File f = new File(dir, m);
-            if (f.exists()) return m;
+            if (new File(dir, m).exists()) return m;
         }
         return null;
+    }
+
+    /** Non-hidden regular files sitting directly in dir. */
+    private static int directFileCount(File dir) {
+        File[] kids = dir.listFiles();
+        if (kids == null) return 0;
+        int n = 0;
+        for (File k : kids) {
+            if (k.isFile() && !k.getName().startsWith(".")) n++;
+        }
+        return n;
     }
 
     private static final class Stats {
@@ -128,8 +146,8 @@ public final class ProjectFinder {
 
     /**
      * Newest file mtime + file count + total size, capped so big trees stay cheap.
-     * The directory's own mtime is deliberately ignored: it only tracks entry
-     * creation/deletion and would make every fresh project look "just now".
+     * The directory's own mtime is ignored: it only tracks entry creation and
+     * would make every freshly created folder claim to be "just now".
      */
     private static Stats measure(File dir, int[] count, long[] bytes, int depth) {
         long newest = 0;
@@ -153,5 +171,37 @@ public final class ProjectFinder {
         }
         if (newest == 0) newest = dir.lastModified();
         return new Stats(newest, count[0], bytes[0]);
+    }
+
+    /**
+     * Last-resort fallback: the newest real files anywhere under the roots.
+     * Lets the user see exactly where the AI put its output, even when no
+     * directory qualifies as a project.
+     */
+    public static List<File> recentFiles(List<File> roots, int maxDepth, int limit) {
+        List<File> out = new ArrayList<>();
+        if (roots == null) return out;
+        for (File r : roots) {
+            if (r != null && r.isDirectory()) collect(r, 0, maxDepth, out, limit * 20);
+        }
+        Collections.sort(out, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        if (out.size() > limit) return new ArrayList<>(out.subList(0, limit));
+        return out;
+    }
+
+    private static void collect(File dir, int depth, int maxDepth, List<File> out, int cap) {
+        if (depth > maxDepth || out.size() >= cap) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        Arrays.sort(kids);
+        for (File k : kids) {
+            if (k.isDirectory()) {
+                String n = k.getName();
+                if (n.startsWith(".") || SKIP.contains(n)) continue;
+                collect(k, depth + 1, maxDepth, out, cap);
+            } else if (k.isFile() && !k.getName().startsWith(".")) {
+                out.add(k);
+            }
+        }
     }
 }
