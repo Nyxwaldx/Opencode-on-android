@@ -1193,20 +1193,77 @@ public class MainActivity extends Activity {
         return String.format(java.util.Locale.US, "%.2f GB", bytes / 1073741824.0);
     }
 
-    /** Pick which container root to browse. Projects usually live under /root. */
+    /**
+     * Export entry point. Projects are detected first so that "give me the thing
+     * the AI just built" is one tap, not a walk down an unknown directory tree.
+     */
     private void showExportRoots() {
         if (container == null) {
             toast("容器尚未就绪");
             return;
         }
+        List<ProjectFinder.Project> projects =
+                ProjectFinder.scan(container.homeDir(), 3, 8);
+
+        List<String> labels = new ArrayList<>();
+        List<Integer> actions = new ArrayList<>();
+        if (!projects.isEmpty()) {
+            labels.add("📦  最近的项目（" + projects.size() + " 个，一键打包）");
+            actions.add(0);
+        }
+        labels.add("📂  浏览 /sdcard     导入的文件、opencode 输出");
+        actions.add(1);
+        labels.add("📂  浏览 /root       全部目录，可逐层进入");
+        actions.add(2);
+
         new AlertDialog.Builder(this)
                 .setTitle("从容器导出")
-                .setItems(new String[]{
-                        "/sdcard     导入的文件、opencode 输出的文件",
-                        "/root       项目目录、配置与会话"
-                }, (d, w) -> showExportBrowser(w == 0 ? container.shareDir() : container.homeDir()))
+                .setItems(labels.toArray(new String[0]), (d, w) -> {
+                    int a = actions.get(w);
+                    if (a == 0) showProjectList(projects);
+                    else if (a == 1) showExportBrowser(container.shareDir());
+                    else showExportBrowser(container.homeDir());
+                })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /** Lists detected projects; tap one to zip it or dig into it. */
+    private void showProjectList(final List<ProjectFinder.Project> projects) {
+        final String[] items = new String[projects.size()];
+        for (int i = 0; i < projects.size(); i++) {
+            ProjectFinder.Project p = projects.get(i);
+            items[i] = p.dir.getName()
+                    + "    " + p.files + " 个文件 · " + human(p.bytes)
+                    + " · " + ago(p.modified);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择要导出的项目")
+                .setItems(items, (d, w) -> {
+                    final ProjectFinder.Project p = projects.get(w);
+                    new AlertDialog.Builder(this)
+                            .setTitle(p.dir.getName())
+                            .setMessage(containerPath(p.dir)
+                                    + "\n\n" + p.files + " 个文件 · " + human(p.bytes)
+                                    + "\n最近修改 " + ago(p.modified))
+                            .setPositiveButton("⬇ 打包为 ZIP", (dd, ww) -> startZipExport(p.dir))
+                            .setNeutralButton("浏览文件", (dd, ww) -> showExportBrowser(p.dir))
+                            .setNegativeButton("取消", null)
+                            .show();
+                })
+                .setNegativeButton("返回", (d, w) -> showExportRoots())
+                .show();
+    }
+
+    /** "3 天前" style label for a timestamp. */
+    private static String ago(long t) {
+        if (t <= 0) return "未知时间";
+        long d = System.currentTimeMillis() - t;
+        if (d < 60_000L) return "刚刚";
+        if (d < 3_600_000L) return (d / 60_000L) + " 分钟前";
+        if (d < 86_400_000L) return (d / 3_600_000L) + " 小时前";
+        if (d < 30L * 86_400_000L) return (d / 86_400_000L) + " 天前";
+        return (d / (30L * 86_400_000L)) + " 个月前";
     }
 
     /** Directory browser: tap a folder to enter, tap a file to export it. */
