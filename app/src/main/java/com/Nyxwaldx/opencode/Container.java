@@ -9,6 +9,7 @@ import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -231,8 +232,65 @@ public final class Container {
 
     // ------------------------------------------------------------------ start
 
+    /**
+     * One-time rescue for installs that predate the /root bind mount.
+     *
+     * <p>Pre-1.6.2 builds passed no {@code -home} to wtermd, so the guest's
+     * {@code /root} was the plain directory inside rootfs. Everything the user
+     * did there — {@code .local/share/opencode} sessions and auth, project
+     * folders, dotfiles — lives in {@code rootfs/root}. Now that {@code home} is
+     * mounted over {@code /root}, that copy would be shadowed. We copy it into
+     * {@code home} without overwriting anything already there (the config
+     * center may have written fresh files), then leave a marker so it runs once.
+     */
+    private void migrateLegacyHome(Listener l) {
+        File marker = new File(home, ".oc_home_migrated");
+        if (marker.exists()) return;
+        home.mkdirs();
+        File legacy = new File(rootfs, "root");
+        if (legacy.isDirectory() && legacy.list() != null && legacy.list().length > 0) {
+            // Only worth announcing when there is actually something to move.
+            l.onStatus("迁移旧数据到 /root…", 99);
+            l.onLog("migrating legacy /root into home/");
+            mergeInto(legacy, home);
+        }
+        try {
+            writeText(marker, "1");
+        } catch (IOException ignored) {
+            // Marker is best-effort; a failed write only means we retry next boot.
+        }
+    }
+
+    /** Copies files from {@code src} to {@code dst} only when absent; recurses into dirs. */
+    private static void mergeInto(File src, File dst) {
+        File[] kids = src.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            File target = new File(dst, k.getName());
+            if (k.isDirectory()) {
+                target.mkdirs();
+                mergeInto(k, target);
+            } else if (k.isFile()) {
+                if (target.exists()) continue;      // config center / newer data wins
+                try (InputStream in = new FileInputStream(k);
+                     OutputStream out = new FileOutputStream(target)) {
+                    byte[] buf = new byte[64 * 1024];
+                    int r;
+                    while ((r = in.read(buf)) != -1) out.write(buf, 0, r);
+                } catch (IOException ignored) {
+                    // Skip unreadable entries; never abort the whole startup.
+                }
+            }
+        }
+    }
+
     public void start(int cols, int rows, Listener l) throws IOException {
         stop();
+        // Older builds never mounted home on /root, so every session, login
+        // token and project the user created actually landed in rootfs/root.
+        // Move that aside into home before the mount hides it, or upgrading
+        // would look like all data vanished.
+        migrateLegacyHome(l);
         List<String> cmd = new ArrayList<>();
         cmd.add(new File(bin, "wtermd").getAbsolutePath());
         cmd.add("-root"); cmd.add(rootfs.getAbsolutePath());
@@ -240,6 +298,7 @@ public final class Container {
         cmd.add("-loader"); cmd.add(new File(bin, "proot-loader").getAbsolutePath());
         cmd.add("-libdir"); cmd.add(bin.getAbsolutePath());
         cmd.add("-tmpdir"); cmd.add(tmp.getAbsolutePath());
+        cmd.add("-home"); cmd.add(home.getAbsolutePath());
         cmd.add("-sdcard"); cmd.add(share.getAbsolutePath());
         // Per-tab /tmp keeps the bun runtime cache and temp files of concurrent
         // tabs from clobbering each other. The bin dir stays shared so

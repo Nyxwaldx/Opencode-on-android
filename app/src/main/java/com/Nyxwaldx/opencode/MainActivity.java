@@ -1628,6 +1628,15 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * Callback for the multi-line editor. Returns true to close the editor and
+     * false to keep it open (after, for example, showing a confirm dialog of its
+     * own). Avoids the old throw-a-magic-string hack for that control flow.
+     */
+    private interface EditorCallback {
+        boolean onSave(String text) throws Exception;
+    }
+
+    /**
      * Everything that used to require typing commands inside the container:
      * API keys, default model, AGENTS.md, custom agent files.
      */
@@ -1750,16 +1759,21 @@ public class MainActivity extends Activity {
                     OcConfig.setApiKey(root, p.id, v);
                     if (!saveConfig(root)) return;
                     if (OcConfig.model(root).isEmpty() && p.hintModel != null) {
-                        // Never write a model silently: a wrong id would make the
-                        // first launch fail with "model not found".
+                        // Never write a model silently: a fixed id can be wrong
+                        // for a given engine build, so prefill it into an input
+                        // the user can correct or blank out before it is saved.
                         new AlertDialog.Builder(this)
                                 .setTitle("顺便设个默认模型？")
-                                .setMessage("当前没有默认模型。\n\n推荐：" + p.hintModel
-                                        + "\n\n设置后写入 config，之后可在「默认模型」里随时改。")
-                                .setPositiveButton("设置", (dd, ww) -> {
-                                    OcConfig.setModel(root, p.hintModel);
-                                    if (saveConfig(root)) afterConfigSaved();
-                                })
+                                .setMessage("当前没有默认模型。下面只是示例，"
+                                        + "如果和你的引擎版本对不上，请直接改；留空则跳过。")
+                                .setPositiveButton("设置", (dd, ww) ->
+                                        inputDialog("默认模型",
+                                                "格式 provider/model，例如 " + p.hintModel
+                                                        + "。留空表示不设置，改用 TUI 里的 /models 选择。",
+                                                p.hintModel, model -> {
+                                                    OcConfig.setModel(root, model.trim());
+                                                    if (saveConfig(root)) afterConfigSaved();
+                                                }))
                                 .setNegativeButton("以后再说", (dd, ww) -> afterConfigSaved())
                                 .show();
                     } else {
@@ -1847,6 +1861,7 @@ public class MainActivity extends Activity {
                 body -> {
                     OcConfig.writeText(f, body);
                     afterConfigSaved();
+                    return true;
                 });
     }
 
@@ -1887,6 +1902,7 @@ public class MainActivity extends Activity {
                             body -> {
                                 OcConfig.writeText(f, body);
                                 afterConfigSaved();
+                                return true;
                             });
                 })
                 .setNegativeButton("取消", null)
@@ -1947,6 +1963,7 @@ public class MainActivity extends Activity {
                                 text, body -> {
                                     OcConfig.writeText(f, body);
                                     afterConfigSaved();
+                                    return true;
                                 });
                     } else {
                         new AlertDialog.Builder(this)
@@ -1977,6 +1994,8 @@ public class MainActivity extends Activity {
                     try {
                         MiniJson.parseObject(body);
                     } catch (IllegalArgumentException e) {
+                        // Keep the editor open behind this warning so "返回修改"
+                        // leaves the user exactly where they were.
                         new AlertDialog.Builder(this)
                                 .setTitle("不是合法 JSON")
                                 .setMessage(e.getMessage()
@@ -1992,10 +2011,11 @@ public class MainActivity extends Activity {
                                 })
                                 .setNegativeButton("返回修改", null)
                                 .show();
-                        throw new IllegalStateException("__handled__");
+                        return false;   // editor stays open; the dialog above handles it
                     }
                     OcConfig.writeText(f, body);
                     afterConfigSaved();
+                    return true;
                 });
     }
 
@@ -2076,7 +2096,7 @@ public class MainActivity extends Activity {
     }
 
     /** Monospace multi-line editor sized to roughly half the screen. */
-    private void editTextDialog(String title, String hint, String initial, final TextCallback cb) {
+    private void editTextDialog(String title, String hint, String initial, final EditorCallback cb) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(18);
@@ -2116,18 +2136,14 @@ public class MainActivity extends Activity {
 
         dlg.setOnShowListener(d -> dlg.getButton(AlertDialog.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
+                    boolean close;
                     try {
-                        cb.onText(et.getText().toString());
-                        dlg.dismiss();
-                    } catch (IllegalStateException e) {
-                        if ("__handled__".equals(e.getMessage())) {
-                            dlg.dismiss();     // inner dialog already took over
-                        } else {
-                            toast(e.getMessage() == null ? "保存失败" : e.getMessage());
-                        }
+                        close = cb.onSave(et.getText().toString());
                     } catch (Exception e) {
                         toast(e.getMessage() == null ? "保存失败" : e.getMessage());
+                        return;
                     }
+                    if (close) dlg.dismiss();
                 }));
         dlg.show();
     }
