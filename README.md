@@ -2,7 +2,7 @@
 
 把 **CLI 版 OpenCode** 装进一个自带 Linux 环境的安卓 App。免 root、离线可用，支持**多标签页并行任务**，并把 OpenCode 依赖的 `Ctrl+X` leader 组合键做成屏幕上的**一键快捷键**——手机软键盘打不出来的组合，点一下就行。
 
-- 交付物：`OpenCodeContainer-1.5.apk`（131 MB，已签名，versionCode 6，可直接安装）
+- 交付物：`OpenCodeContainer-1.6.apk`（131 MB，已签名，versionCode 7，可直接安装）
 - 源码：本目录（Android Studio 工程 + 无 Gradle 的命令行构建脚本）
 - 容器内 OpenCode 版本：**2.4.4**（arm64 musl 单文件，已内置，无需联网安装）
 
@@ -33,7 +33,7 @@ OpenCode 是 TUI 程序，日常操作大量依赖组合键：
 
 **要求**：Android 7.0+（minSdk 24），**arm64** 设备，约 400 MB 可用空间。
 
-1. 安装 `OpenCodeContainer-1.5.apk`（需允许"未知来源"）。
+1. 安装 `OpenCodeContainer-1.6.apk`（需允许"未知来源"）。
 2. 首次启动会自动解压运行时：Alpine rootfs（6 MB）+ OpenCode 引擎（245 MB）。进度显示在屏幕上，一般 1–2 分钟，**只需一次**。
 3. 进入终端后：
 
@@ -140,6 +140,25 @@ oc-help               # 随时查看快捷键
 
 > 内存：每个标签是一个 proot + shell，跑 opencode 时约多占 100–200 MB。6 个标签在 8 GB 平板上没问题，4 GB 机型建议不超过 3 个。
 
+### 3.6 配置中心（API Key / AGENTS.md / Agent）
+
+菜单 `⋮` → **⚙ 配置中心**，不用进终端敲命令，直接改文件。所有写入都落在 App 私有目录，通过 proot 的 `/root` 绑定即时对容器生效。
+
+| 入口 | 作用 | 写入位置 |
+|---|---|---|
+| 🔑 API Key | 为 Anthropic / OpenAI / Google / OpenRouter / DeepSeek / xAI / Groq 填 Key，可更换、删除；也可添加任意 OpenAI 兼容服务（baseURL + 模型） | `providers.<id>.settings.apiKey` |
+| 🤖 默认模型 | 设置 `provider/model`，留空则清除 | `model` |
+| 📝 全局 AGENTS.md | 对所有项目生效的规则 | `~/.config/opencode/AGENTS.md` |
+| 📝 项目 AGENTS.md | 只对选中项目生效，自动列出识别到的项目 | `<项目>/AGENTS.md` |
+| 🧩 自定义 Agent | 新建 / 编辑 / 删除 `agents/*.md`（带 frontmatter 模板） | `~/.config/opencode/agents/` |
+| 🧾 原始 opencode.json | 直接编辑文本，保存前校验 JSON；JSONC 允许保存但会提示 | `~/.config/opencode/opencode.json` |
+
+- 首次填 Key 时，如果 `model` 为空，会自动写入该服务商的推荐模型，省掉再跑一次 `/models`。
+- 修改后需要**重启 opencode**（退出 TUI 重新运行，或关掉标签页新建）。
+- 保存是原子的（先写 `.tmp` 再改名），中途断电不会留下半截配置。
+- 遇到用户手写的 JSONC（带 `//` 注释）时，结构化编辑会拒绝执行并提示改用「原始 opencode.json」，不会覆盖或丢失注释以外的字段。
+- Key 以明文保存在 App 私有目录（其他应用无法读取，但 root 设备可读）。
+
 ## 四、架构
 
 ```
@@ -196,7 +215,7 @@ tmp/s1/    每个标签一份：proot/ = PROOT_TMP_DIR，guest/ = 绑定到 /tmp
 export ANDROID_SDK_ROOT=/path/to/android-sdk   # 需 build-tools;34.0.0 + platforms;android-34
 bash tools/fetch_engine.sh 2.4.4               # 从 GitHub Releases 下载引擎（约 123 MB）
 bash tools/build_apk.sh
-# 产物：./OpenCodeContainer-1.5.apk
+# 产物：./OpenCodeContainer-1.6.apk
 ```
 
 > 源码压缩包里**不含** 123 MB 的 `opencode.gz`（超资料库上传上限，也没必要重复存）。首次构建前跑一次 `fetch_engine.sh` 即可；换版本就传版本号。

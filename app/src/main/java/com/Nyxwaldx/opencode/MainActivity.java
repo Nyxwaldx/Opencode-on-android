@@ -31,6 +31,7 @@ import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -43,7 +44,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 public class MainActivity extends Activity {
 
@@ -860,6 +863,7 @@ public class MainActivity extends Activity {
                 "重置容器（清空 rootfs 与 home）",
                 "诊断信息",
                 "检查 OpenCode 更新…",
+                "⚙ 配置中心：API Key / AGENTS.md / 模型",
                 "关于 / 快捷键说明"
         };
         new AlertDialog.Builder(this)
@@ -924,6 +928,9 @@ public class MainActivity extends Activity {
                             checkUpdate();
                             break;
                         case 13:
+                            showConfigCenter();
+                            break;
+                        case 14:
                             showHelp();
                             break;
                     }
@@ -1570,6 +1577,497 @@ public class MainActivity extends Activity {
                 });
             }
         }, "oc-update").start();
+    }
+
+    // ------------------------------------------------------------ config UI
+
+    /** Callback for the small text dialogs below. */
+    private interface TextCallback {
+        void onText(String text) throws Exception;
+    }
+
+    /**
+     * Everything that used to require typing commands inside the container:
+     * API keys, default model, AGENTS.md, custom agent files.
+     */
+    private void showConfigCenter() {
+        if (container == null) {
+            toast("容器尚未就绪");
+            return;
+        }
+        String[] items = {
+                "🔑  API Key：配置 / 更换 / 删除",
+                "🤖  默认模型（provider/model）",
+                "📝  全局 AGENTS.md（对所有项目生效）",
+                "📝  项目 AGENTS.md（只对该项目生效）",
+                "🧩  自定义 Agent（agents/*.md）",
+                "🧾  原始 opencode.json",
+                "📂  配置文件位置与状态"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("配置中心")
+                .setItems(items, (d, w) -> {
+                    switch (w) {
+                        case 0: showApiKeys(); break;
+                        case 1: editDefaultModel(); break;
+                        case 2: editGlobalAgents(); break;
+                        case 3: editProjectAgents(); break;
+                        case 4: showAgentFiles(); break;
+                        case 5: showRawConfig(); break;
+                        default: showConfigPaths(); break;
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    /** Loads config, explaining the JSONC case instead of silently failing. */
+    private Map<String, Object> loadConfigOrExplain() {
+        File f = OcConfig.file(container.homeDir());
+        try {
+            return OcConfig.load(f);
+        } catch (IllegalArgumentException e) {
+            new AlertDialog.Builder(this)
+                    .setTitle("配置文件无法结构化编辑")
+                    .setMessage(e.getMessage()
+                            + "\n\nopencode 支持 JSONC（带 // 注释），这里只能安全解析纯 JSON。"
+                            + "请改用「原始 opencode.json」直接编辑文本。")
+                    .setPositiveButton("去改文本", (d, w) -> showRawConfig())
+                    .setNegativeButton("取消", null)
+                    .show();
+            return null;
+        }
+    }
+
+    private boolean saveConfig(Map<String, Object> root) {
+        try {
+            OcConfig.save(OcConfig.file(container.homeDir()), root);
+            return true;
+        } catch (IOException e) {
+            toast("保存失败：" + e.getMessage());
+            return false;
+        }
+    }
+
+    private void afterConfigSaved() {
+        toast("已保存 · 重启 opencode 后生效（退出 TUI 再运行，或关掉标签页新建）");
+    }
+
+    // ------------------------------------------------------------ API keys
+
+    private void showApiKeys() {
+        final Map<String, Object> root = loadConfigOrExplain();
+        if (root == null) return;
+
+        List<OcConfig.Provider> ps = OcConfig.presets();
+        List<String> labels = new ArrayList<>();
+        for (OcConfig.Provider p : ps) {
+            String key = OcConfig.apiKey(root, p.id);
+            labels.add(p.label + "    " + (key.isEmpty() ? "未配置" : "已配置 " + OcConfig.mask(key)));
+        }
+        labels.add("＋  自定义服务（OpenAI 兼容：baseURL + 模型）");
+
+        new AlertDialog.Builder(this)
+                .setTitle("API Key")
+                .setItems(labels.toArray(new String[0]), (d, w) -> {
+                    if (w == ps.size()) showCustomProvider();
+                    else askApiKey(root, ps.get(w));
+                })
+                .setNegativeButton("返回", (d, w) -> showConfigCenter())
+                .show();
+    }
+
+    private void askApiKey(final Map<String, Object> root, final OcConfig.Provider p) {
+        final String current = OcConfig.apiKey(root, p.id);
+        if (!current.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle(p.label)
+                    .setMessage("当前：" + OcConfig.mask(current)
+                            + "\n写入位置：providers." + p.id + ".settings.apiKey")
+                    .setPositiveButton("更换", (d, w) -> promptApiKey(root, p))
+                    .setNeutralButton("删除", (d, w) -> {
+                        OcConfig.clearApiKey(root, p.id);
+                        if (saveConfig(root)) {
+                            toast("已删除 " + p.label + " 的 Key");
+                            showApiKeys();
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        promptApiKey(root, p);
+    }
+
+    private void promptApiKey(final Map<String, Object> root, final OcConfig.Provider p) {
+        inputDialog(p.label + " API Key",
+                "写入 providers." + p.id + ".settings.apiKey\n"
+                        + "对应环境变量：" + p.env + "（写在配置里更省事，明文保存在 App 私有目录）",
+                "", text -> {
+                    String v = text.trim();
+                    if (v.isEmpty()) throw new IllegalArgumentException("没有输入内容");
+                    OcConfig.setApiKey(root, p.id, v);
+                    if (!saveConfig(root)) return;
+                    boolean auto = false;
+                    if (OcConfig.model(root).isEmpty() && p.hintModel != null) {
+                        OcConfig.setModel(root, p.hintModel);
+                        if (saveConfig(root)) auto = true;
+                    }
+                    afterConfigSaved();
+                    if (auto) toast("已同时把默认模型设为 " + p.hintModel);
+                });
+    }
+
+    /** Registers an OpenAI-compatible endpoint (DeepSeek proxy, vLLM, one-api...). */
+    private void showCustomProvider() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        box.setPadding(pad, dp(6), pad, 0);
+
+        EditText id = field("标识（英文小写，如 acme）", "");
+        EditText name = field("显示名（可留空）", "");
+        EditText base = field("baseURL（如 https://api.deepseek.com/v1）", "");
+        EditText model = field("模型 ID（如 deepseek-chat）", "");
+        EditText key = field("API Key", "");
+        for (EditText e : new EditText[]{id, name, base, model, key}) box.addView(e);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("自定义 OpenAI 兼容服务")
+                .setMessage("会写入 providers.<标识>，package 用 openai-compatible，同时登记一个模型。")
+                .setView(box)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+
+        dlg.setOnShowListener(x -> dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    String pid = id.getText().toString().trim().toLowerCase();
+                    String url = base.getText().toString().trim();
+                    String mid = model.getText().toString().trim();
+                    if (!pid.matches("[a-z0-9][a-z0-9._-]*")) {
+                        toast("标识只能用英文小写、数字、点、横线");
+                        return;
+                    }
+                    if (url.isEmpty() || mid.isEmpty()) {
+                        toast("baseURL 和模型 ID 必填");
+                        return;
+                    }
+                    Map<String, Object> root = loadConfigOrExplain();
+                    if (root == null) return;
+                    OcConfig.addCustomProvider(root, pid, name.getText().toString(),
+                            url, mid, key.getText().toString());
+                    if (!saveConfig(root)) return;
+                    dlg.dismiss();
+                    afterConfigSaved();
+                    toast("已添加 " + pid + "/" + mid);
+                }));
+        dlg.show();
+    }
+
+    // --------------------------------------------------------------- model
+
+    private void editDefaultModel() {
+        final Map<String, Object> root = loadConfigOrExplain();
+        if (root == null) return;
+        String cur = OcConfig.model(root);
+        inputDialog("默认模型",
+                "格式 provider/model，例如 anthropic/claude-sonnet-5-5。留空则清除（改用 /models 里选的）。",
+                cur, text -> {
+                    OcConfig.setModel(root, text.trim());
+                    if (saveConfig(root)) afterConfigSaved();
+                });
+    }
+
+    // ------------------------------------------------------------ agents.md
+
+    private static final String AGENTS_TEMPLATE =
+            "# 全局规则\n\n"
+                    + "- 用中文回答。\n"
+                    + "- 改代码前先读相关文件，不要凭猜测修改。\n"
+                    + "- 回复简洁，不要复述已经说过的内容。\n";
+
+    private void editGlobalAgents() {
+        final File f = OcConfig.globalAgents(container.homeDir());
+        String text = OcConfig.readText(f, 512 * 1024);
+        boolean fresh = text.isEmpty();
+        editTextDialog("全局 AGENTS.md",
+                fresh ? "文件还不存在，保存后创建。" : "路径：~/.config/opencode/AGENTS.md",
+                fresh ? AGENTS_TEMPLATE : text,
+                body -> {
+                    OcConfig.writeText(f, body);
+                    afterConfigSaved();
+                });
+    }
+
+    private void editProjectAgents() {
+        final List<ProjectFinder.Project> projects =
+                ProjectFinder.scan(container.homeDir(), 3, 20);
+        if (projects.isEmpty()) {
+            toast("没找到项目目录，先在 /root 下建一个");
+            return;
+        }
+        String[] items = new String[projects.size()];
+        for (int i = 0; i < projects.size(); i++) {
+            ProjectFinder.Project p = projects.get(i);
+            items[i] = p.dir.getName() + "    " + containerPath(p.dir);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("为哪个项目写 AGENTS.md")
+                .setItems(items, (d, w) -> {
+                    final File dir = projects.get(w).dir;
+                    final File f = new File(dir, "AGENTS.md");
+                    String text = OcConfig.readText(f, 512 * 1024);
+                    boolean fresh = text.isEmpty();
+                    editTextDialog(dir.getName() + " / AGENTS.md",
+                            fresh ? "保存后创建 " + containerPath(f) : "路径：" + containerPath(f),
+                            fresh ? "# " + dir.getName() + " 项目规则\n\n- \n" : text,
+                            body -> {
+                                OcConfig.writeText(f, body);
+                                afterConfigSaved();
+                            });
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // ----------------------------------------------------------- agent files
+
+    private void showAgentFiles() {
+        final File dir = OcConfig.agentsDir(container.homeDir());
+        File[] all = dir.listFiles();
+        final List<File> files = new ArrayList<>();
+        if (all != null) {
+            Arrays.sort(all);
+            for (File f : all) if (f.isFile() && f.getName().endsWith(".md")) files.add(f);
+        }
+        List<String> labels = new ArrayList<>();
+        labels.add("＋  新建 Agent");
+        for (File f : files) labels.add("🤖  " + f.getName() + "    " + human(f.length()));
+
+        new AlertDialog.Builder(this)
+                .setTitle("自定义 Agent")
+                .setItems(labels.toArray(new String[0]), (d, w) -> {
+                    if (w == 0) newAgentFile(dir);
+                    else editAgentFile(files.get(w - 1));
+                })
+                .setNegativeButton("返回", (d, w) -> showConfigCenter())
+                .show();
+    }
+
+    private void newAgentFile(final File dir) {
+        inputDialog("新建 Agent", "文件名，例如 reviewer.md（会自动补 .md）", "",
+                text -> {
+                    String name = text.trim();
+                    if (name.isEmpty()) throw new IllegalArgumentException("没有输入文件名");
+                    if (!name.endsWith(".md")) name += ".md";
+                    if (name.contains("/")) throw new IllegalArgumentException("文件名不能带斜杠");
+                    final File f = new File(dir, name);
+                    if (f.exists()) throw new IllegalArgumentException("同名文件已存在");
+                    String body = "---\n"
+                            + "description: 什么时候该用这个 agent\n"
+                            + "mode: subagent\n"
+                            + "---\n\n"
+                            + "你是一个专注于该任务的助手。\n";
+                    OcConfig.writeText(f, body);
+                    afterConfigSaved();
+                    editAgentFile(f);
+                });
+    }
+
+    private void editAgentFile(final File f) {
+        new AlertDialog.Builder(this)
+                .setTitle(f.getName())
+                .setItems(new String[]{"✏️ 编辑", "🗑 删除"}, (d, w) -> {
+                    if (w == 0) {
+                        String text = OcConfig.readText(f, 512 * 1024);
+                        editTextDialog(f.getName(), "路径：~/.config/opencode/agents/" + f.getName(),
+                                text, body -> {
+                                    OcConfig.writeText(f, body);
+                                    afterConfigSaved();
+                                });
+                    } else {
+                        new AlertDialog.Builder(this)
+                                .setTitle("删除 " + f.getName() + "？")
+                                .setPositiveButton("删除", (dd, ww) -> {
+                                    if (f.delete()) toast("已删除");
+                                    else toast("删除失败");
+                                    showAgentFiles();
+                                })
+                                .setNegativeButton("取消", null)
+                                .show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // -------------------------------------------------------------- raw json
+
+    private void showRawConfig() {
+        final File f = OcConfig.file(container.homeDir());
+        String text = OcConfig.readText(f, 2 << 20);
+        if (text.isEmpty()) {
+            text = "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n";
+        }
+        editTextDialog("opencode.json", "路径：~/.config/opencode/opencode.json", text,
+                body -> {
+                    try {
+                        MiniJson.parseObject(body);
+                    } catch (IllegalArgumentException e) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("不是合法 JSON")
+                                .setMessage(e.getMessage()
+                                        + "\n\n如果是 JSONC（含注释），可以照样保存；opencode 能读，"
+                                        + "但配置中心的其他功能将无法解析它。")
+                                .setPositiveButton("仍然保存", (d, w) -> {
+                                    try {
+                                        OcConfig.writeText(f, body);
+                                        afterConfigSaved();
+                                    } catch (IOException io) {
+                                        toast("保存失败：" + io.getMessage());
+                                    }
+                                })
+                                .setNegativeButton("返回修改", null)
+                                .show();
+                        throw new IllegalStateException("__handled__");
+                    }
+                    OcConfig.writeText(f, body);
+                    afterConfigSaved();
+                });
+    }
+
+    private void showConfigPaths() {
+        File cfg = OcConfig.file(container.homeDir());
+        File ag = OcConfig.globalAgents(container.homeDir());
+        File ad = OcConfig.agentsDir(container.homeDir());
+        int configured = 0;
+        String model = "";
+        try {
+            Map<String, Object> root = OcConfig.load(cfg);
+            model = OcConfig.model(root);
+            for (OcConfig.Provider p : OcConfig.presets()) {
+                if (!OcConfig.apiKey(root, p.id).isEmpty()) configured++;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // JSONC or broken: counts stay at zero, the path is still useful.
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("opencode.json\n").append(containerPath(cfg)).append("\n\n");
+        sb.append("AGENTS.md\n").append(containerPath(ag)).append("\n\n");
+        sb.append("agents/\n").append(containerPath(ad)).append("\n\n");
+        sb.append("已配置 Key：").append(configured).append(" 个服务商\n");
+        sb.append("默认模型：").append(model.isEmpty() ? "（未设置，用 /models 选）" : model);
+
+        new AlertDialog.Builder(this)
+                .setTitle("配置文件位置")
+                .setMessage(sb.toString())
+                .setPositiveButton("好", null)
+                .show();
+    }
+
+    // ------------------------------------------------------- dialog helpers
+
+    private EditText field(String hint, String initial) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(initial);
+        e.setSingleLine(true);
+        e.setTextSize(13);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(6);
+        e.setLayoutParams(lp);
+        return e;
+    }
+
+    private void inputDialog(String title, String message, String initial, final TextCallback cb) {
+        final EditText et = field("", initial);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        box.setPadding(pad, dp(8), pad, 0);
+        box.addView(et);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setView(box)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+
+        dlg.setOnShowListener(d -> {
+            et.requestFocus();
+            dlg.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                try {
+                    cb.onText(et.getText().toString());
+                    dlg.dismiss();
+                } catch (Exception e) {
+                    toast(e.getMessage() == null ? "保存失败" : e.getMessage());
+                }
+            });
+        });
+        dlg.show();
+    }
+
+    /** Monospace multi-line editor sized to roughly half the screen. */
+    private void editTextDialog(String title, String hint, String initial, final TextCallback cb) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        box.setPadding(pad, dp(6), pad, 0);
+
+        if (hint != null && !hint.isEmpty()) {
+            TextView tv = new TextView(this);
+            tv.setText(hint);
+            tv.setTextSize(11);
+            tv.setTextColor(0xFF8B949E);
+            tv.setPadding(0, 0, 0, dp(6));
+            box.addView(tv);
+        }
+
+        final EditText et = new EditText(this);
+        et.setText(initial);
+        et.setTextSize(12);
+        et.setTypeface(android.graphics.Typeface.MONOSPACE);
+        et.setGravity(Gravity.TOP | Gravity.START);
+        et.setBackgroundColor(0xFF0F141C);
+        et.setTextColor(0xFFE6EDF3);
+        et.setPadding(dp(8), dp(8), dp(8), dp(8));
+        et.setHorizontallyScrolling(false);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(et, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        int h = (int) (getResources().getDisplayMetrics().heightPixels * 0.52);
+        box.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h));
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(box)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+
+        dlg.setOnShowListener(d -> dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    try {
+                        cb.onText(et.getText().toString());
+                        dlg.dismiss();
+                    } catch (IllegalStateException e) {
+                        if ("__handled__".equals(e.getMessage())) {
+                            dlg.dismiss();     // inner dialog already took over
+                        } else {
+                            toast(e.getMessage() == null ? "保存失败" : e.getMessage());
+                        }
+                    } catch (Exception e) {
+                        toast(e.getMessage() == null ? "保存失败" : e.getMessage());
+                    }
+                }));
+        dlg.show();
     }
 
     private void showHelp() {
