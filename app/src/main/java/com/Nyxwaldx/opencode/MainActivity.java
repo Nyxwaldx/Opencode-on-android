@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -30,6 +31,8 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -103,6 +106,8 @@ public class MainActivity extends Activity {
     /** Version bundled in this APK's assets (kept in sync by the build script). */
     private static final String BUILD_VERSION = "2.4.4";
     private volatile boolean pageReady;
+    private volatile String pageError = "";
+    private volatile String pageLoadMode = "";
     private int cols = 80, rows = 24;
     private float fontSize = 13f;
 
@@ -148,7 +153,7 @@ public class MainActivity extends Activity {
         findViewById(R.id.btnPaste).setOnClickListener(v -> pasteToTerminal());
         findViewById(R.id.btnMenu).setOnClickListener(v -> showMenu());
 
-        web.loadUrl("file:///android_asset/web/index.html");
+        loadTerminalPage();
 
         // If the page never finishes, nothing ever asks for a session and the
         // overlay would sit on its initial text forever. Some virtualised
@@ -157,10 +162,11 @@ public class MainActivity extends Activity {
             if (pageReady || isFinishing()) return;
             overlay.setVisibility(View.VISIBLE);
             overlay.setText("终端界面没有加载出来（WebView 未就绪）。\n\n"
+                    + (pageError.isEmpty() ? "" : "错误：" + pageError + "\n\n")
                     + "部分虚拟化 / 分身环境会缺失或禁用系统 WebView，界面因此空白。\n"
                     + "请安装或更新「Android System WebView」（或 Chrome），"
-                    + "或把本应用安装到系统本体后重试。\n\n点此查看诊断信息");
-            overlay.setOnClickListener(v -> showDiagnostics());
+                    + "或把本应用安装到系统本体后重试。\n\n点此重试 / 诊断");
+            overlay.setOnClickListener(v -> showPageFailure());
         }, 12000);
     }
 
@@ -182,6 +188,19 @@ public class MainActivity extends Activity {
         web.addJavascriptInterface(new Bridge(), "Native");
         web.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                pageError = "";
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                pageError = "加载错误 " + error.getErrorCode() + ": "
+                        + error.getDescription() + " @ " + request.getUrl();
+                Log.w(TAG, pageError);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 pageReady = true;
                 view.evaluateJavascript("OC.setFont(" + fontSize + ")", null);
@@ -196,6 +215,44 @@ public class MainActivity extends Activity {
                 ui.postDelayed(() -> web.evaluateJavascript("OC.fit()", null), 80);
             }
         });
+    }
+
+    /**
+     * Loads the terminal page with every resource inlined. Virtualised
+     * sandboxes often break file:///android_asset/... sub-resource loading,
+     * which leaves a black WebView and never fires onPageFinished.
+     */
+    private void loadTerminalPage() {
+        try {
+            String html = readAssetText("web/index.html");
+            String css = readAssetText("web/xterm.css");
+            String js = readAssetText("web/xterm.js");
+            String fit = readAssetText("web/addon-fit.js");
+            html = html.replace("<link rel=\"stylesheet\" href=\"xterm.css\">",
+                    "<style>\n" + css.replace("</style", "<\\/style") + "\n</style>");
+            html = html.replace("<script src=\"xterm.js\"></script>",
+                    "<script>\n" + js.replace("</script", "<\\/script") + "\n</script>");
+            html = html.replace("<script src=\"addon-fit.js\"></script>",
+                    "<script>\n" + fit.replace("</script", "<\\/script") + "\n</script>");
+            pageLoadMode = "内联资源";
+            web.loadDataWithBaseURL("https://opencode.local/", html,
+                    "text/html", "UTF-8", null);
+        } catch (Exception e) {
+            pageLoadMode = "file:// 回退";
+            pageError = "读取页面资源失败: " + e;
+            Log.w(TAG, "inline terminal page failed", e);
+            web.loadUrl("file:///android_asset/web/index.html");
+        }
+    }
+
+    private String readAssetText(String name) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (InputStream in = getAssets().open(name)) {
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+        }
+        return new String(bos.toByteArray(), "UTF-8");
     }
 
     // ---------------------------------------------------------------- lifecycle
@@ -500,6 +557,24 @@ public class MainActivity extends Activity {
                 }
             }
         }, 10000);
+    }
+
+    private void showPageFailure() {
+        new AlertDialog.Builder(this)
+                .setTitle("终端页面未加载")
+                .setMessage("加载方式: " + pageLoadMode
+                        + "\n页面就绪: " + pageReady
+                        + "\n错误: " + (pageError.isEmpty() ? "无" : pageError)
+                        + "\n\nWebView: " + webViewInfo())
+                .setPositiveButton("重试加载", (d, w) -> {
+                    pageReady = false;
+                    overlay.setVisibility(View.VISIBLE);
+                    overlay.setText("正在重新加载终端…");
+                    loadTerminalPage();
+                })
+                .setNeutralButton("诊断信息", (d, w) -> showDiagnostics())
+                .setNegativeButton("关闭", null)
+                .show();
     }
 
     private void showStartFailure(String detail, final Session s) {
@@ -2497,6 +2572,8 @@ public class MainActivity extends Activity {
     private void showDiagnostics() {
         final String report = "WebView: " + webViewInfo()
                 + "\n页面就绪: " + pageReady
+                + "\n加载方式: " + pageLoadMode
+                + "\n页面错误: " + (pageError.isEmpty() ? "无" : pageError)
                 + "\n\n" + (container == null ? "容器未初始化" : container.selfTest());
         new AlertDialog.Builder(this)
                 .setTitle("诊断信息")
