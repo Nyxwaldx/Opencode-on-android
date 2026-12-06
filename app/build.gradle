@@ -12,8 +12,8 @@ android {
         // 28 on purpose: Android 10+ blocks execve() of files under the app's
         // data dir for targetSdk >= 29, and this app runs proot/wtermd from there.
         targetSdk 28
-        versionCode 11
-        versionName "1.7.1"
+        versionCode 12
+        versionName "1.7.2"
     }
 
     compileOptions {

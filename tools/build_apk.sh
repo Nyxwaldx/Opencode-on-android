@@ -9,7 +9,7 @@ SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/root/android/sdk}}"
 BT="$SDK/build-tools/34.0.0"
 PLATFORM="$SDK/platforms/android-34/android.jar"
 OUT="$ROOT/build/out"
-APK_NAME="${APK_NAME:-OpenCodeContainer-1.7.1.apk}"
+APK_NAME="${APK_NAME:-OpenCodeContainer-1.7.2.apk}"
 
 if [ ! -x "$BT/aapt2" ]; then
   echo "aapt2 not found under $BT" >&2
@@ -31,8 +31,8 @@ echo "==> 2/6 链接资源与 assets（约 83MB，稍等）"
   --java "$OUT/gen" \
   --min-sdk-version 24 \
   --target-sdk-version 28 \
-  --version-code 11 \
-  --version-name "1.7.1" \
+  --version-code 12 \
+  --version-name "1.7.2" \
   -0 gz -0 so -0 tar -0 js -0 css \
   --no-compress \
   "$OUT/compiled/res.zip"

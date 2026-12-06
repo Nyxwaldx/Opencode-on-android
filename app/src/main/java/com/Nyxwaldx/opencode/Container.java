@@ -12,6 +12,7 @@ import android.util.Base64;
 import android.util.Log;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -23,6 +24,7 @@ import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -67,6 +69,11 @@ public final class Container {
     private Thread reader;
     private Thread errReader;
     private volatile boolean running;
+
+    /** Result of the last start-up probe, shown in the diagnostics dialog. */
+    private volatile String envReport = "(尚未探测)";
+    /** Last stage reached, so a stuck startup can be located remotely. */
+    private volatile String stage = "未开始";
 
     public Container(Context ctx, String tabId) {
         this.app = ctx.getApplicationContext();
@@ -120,18 +127,36 @@ public final class Container {
         tmp.mkdirs();
         guestTmp.mkdirs();
 
+        stage = "复制运行时组件";
         String[] bins = {"proot", "proot-loader", "libtalloc.so.2", "libandroid-shmem.so", "wtermd"};
         for (int i = 0; i < bins.length; i++) {
+            stage = "复制 " + bins[i];
+            l.onStatus("解压运行时组件 " + (i + 1) + "/" + bins.length, 2 + i * 2);
             File out = new File(bin, bins[i]);
             copyAsset("bin/" + bins[i], out, -1);
             out.setExecutable(true, false);
             out.setReadable(true, false);
-            l.onStatus("解压运行时组件 " + (i + 1) + "/" + bins.length, 2 + i * 2);
         }
+
+        // Prove that this environment still lets us exec a bundled binary before
+        // we spend a minute unpacking 245 MB. Virtualising sandboxes (VirtualPlay,
+        // dual-app helpers, parallel spaces) redirect the data dir and often
+        // block or deadlock on exec of app-private files; without this probe the
+        // UI would sit on "preparing" forever with nothing to report.
+        stage = "检查运行环境";
+        l.onStatus("检查运行环境…", 12);
+        Run pr = runBounded(new String[]{new File(bin, "proot").getAbsolutePath(), "--version"},
+                bin, bin.getAbsolutePath(), 8000);
+        if (pr.failed()) {
+            throw new IOException(execBlockedMessage("proot 无法执行", pr));
+        }
+        envReport = buildEnvReport(pr.out.trim());
+        l.onLog("probe: " + envReport.replace('\n', ' '));
 
         if (!new File(rootfs, ".oc_installed").exists()) {
             deleteTree(rootfs);
             rootfs.mkdirs();
+            stage = "展开 rootfs";
             l.onStatus("展开 Alpine rootfs…", 14);
             long[] last = {0};
             try (InputStream in = app.getAssets().open("rootfs.tar.gz")) {
@@ -149,6 +174,7 @@ public final class Container {
 
         File opencode = new File(bin, "opencode");
         if (!opencode.exists() || opencode.length() < 50L * 1024 * 1024) {
+            stage = "解压引擎";
             l.onStatus("解压 OpenCode 引擎…", 25);
             File part = new File(bin, "opencode.part");
             AssetManager am = app.getAssets();
@@ -172,39 +198,212 @@ public final class Container {
             if (opencode.exists()) //noinspection ResultOfMethodCallIgnored
                 opencode.delete();
             if (!part.renameTo(opencode)) {
-                throw new IOException("cannot install opencode");
+                // Redirected / sandboxed filesystems sometimes refuse rename
+                // across their virtual mount points; fall back to a plain copy
+                // instead of failing after unpacking 245 MB.
+                try (InputStream in = new FileInputStream(part);
+                     FileOutputStream out = new FileOutputStream(opencode)) {
+                    byte[] buf = new byte[1 << 16];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                //noinspection ResultOfMethodCallIgnored
+                part.delete();
+                if (opencode.length() < 50L * 1024 * 1024) {
+                    throw new IOException("cannot install opencode");
+                }
             }
             opencode.setExecutable(true, false);
         }
 
+        stage = "配置网络";
         l.onStatus("配置网络…", 72);
         writeResolvConf();
 
+        stage = "就绪";
         l.onStatus("就绪", 100);
-        l.onLog("selftest " + selfTest());
+        l.onLog("prepare done");
     }
 
-    /** Quick capability probe shown in the diagnostics dialog. */
+    /**
+     * Runs a command with a hard wall-clock cap. A sandbox that intercepts
+     * {@code execve} can leave {@code Process.start()} blocked forever, so the
+     * call happens on a throw-away daemon thread that we simply stop waiting on.
+     */
+    private static Run runBounded(String[] cmd, File dir, String libPath, long timeoutMs) {
+        final Run r = new Run();
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        Thread t = new Thread(() -> {
+            Process p = null;
+            try {
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                if (dir != null) pb.directory(dir);
+                pb.redirectErrorStream(true);
+                if (libPath != null) pb.environment().put("LD_LIBRARY_PATH", libPath);
+                p = pb.start();
+                try (InputStream in = p.getInputStream()) {
+                    byte[] b = new byte[4096];
+                    int n;
+                    while ((n = in.read(b)) > 0) {
+                        synchronized (buf) {
+                            if (buf.size() < 16384) buf.write(b, 0, n);
+                        }
+                    }
+                }
+                if (p.waitFor(2, TimeUnit.SECONDS)) r.exit = p.exitValue();
+            } catch (Exception e) {
+                synchronized (buf) {
+                    try {
+                        buf.write(("ERR " + e.getClass().getSimpleName() + ": " + e.getMessage())
+                                .getBytes("UTF-8"));
+                    } catch (Exception ignored) {
+                    }
+                }
+            } finally {
+                if (p != null) p.destroy();
+            }
+        }, "oc-probe");
+        t.setDaemon(true);
+        t.start();
+        try {
+            t.join(timeoutMs);
+        } catch (InterruptedException ignored) {
+        }
+        synchronized (buf) {
+            r.out = new String(buf.toByteArray());
+        }
+        if (t.isAlive()) r.timedOut = true;
+        return r;
+    }
+
+    private static final class Run {
+        boolean timedOut;
+        int exit = -1;
+        String out = "";
+
+        /**
+         * Conservative: exit codes vary between proot builds, so only clearly
+         * bad outcomes count as failure. Anything ambiguous is reported later
+         * by the real launch instead of blocking every installation.
+         */
+        boolean failed() {
+            if (timedOut) return true;
+            String s = out == null ? "" : out;
+            if (s.startsWith("ERR ")) return true;
+            String low = s.toLowerCase();
+            return low.contains("cannot link") || low.contains("permission denied")
+                    || low.contains("exec format error");
+        }
+    }
+
+    /** Starts a child process, but never blocks the caller for more than {@code timeoutMs}. */
+    private Process startBounded(final ProcessBuilder pb, long timeoutMs) throws IOException {
+        final Process[] ref = new Process[1];
+        final IOException[] err = new IOException[1];
+        Thread t = new Thread(() -> {
+            try {
+                ref[0] = pb.start();
+            } catch (IOException e) {
+                err[0] = e;
+            }
+        }, "oc-spawn");
+        t.setDaemon(true);
+        t.start();
+        try {
+            t.join(timeoutMs);
+        } catch (InterruptedException ignored) {
+        }
+        if (t.isAlive()) return null;          // execve is wedged somewhere below us
+        if (err[0] != null) throw err[0];
+        if (ref[0] == null) throw new IOException("进程未能启动（未知原因）");
+        return ref[0];
+    }
+
+    private String execBlockedMessage(String what, Run r) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("无法在当前环境运行容器进程（").append(what).append("）。\n\n");
+        if (r.timedOut) {
+            sb.append("进程启动后 8 秒没有任何响应，疑似被执行环境阻塞。\n\n");
+        } else if (r.out != null && !r.out.trim().isEmpty()) {
+            sb.append("系统返回：\n").append(trimOutput(r.out)).append("\n\n");
+        } else {
+            sb.append("系统返回：退出码 ").append(r.exit).append("，无输出。\n\n");
+        }
+        sb.append("最常见的原因是：本应用被安装在 VirtualPlay、双开助手、平行空间这类")
+                .append("“虚拟化 / 分身”环境里。它们会把应用数据目录重定向，并且通常禁止")
+                .append("（或极不稳定地）执行数据目录里的本地程序 proot / wtermd，")
+                .append("所以容器无法启动。\n\n")
+                .append("建议：退出分身空间，把本应用直接安装到系统本体后重新打开。")
+                .append("如果在虚拟机里使用，请选能提供完整 Android 系统的方案（如 VMOS），")
+                .append("而不是应用级分身。");
+        return sb.toString();
+    }
+
+    private static String trimOutput(String s) {
+        String v = s.trim();
+        if (v.length() > 600) v = v.substring(0, 600) + "…";
+        return v;
+    }
+
+    /**
+     * Capability report for the diagnostics dialog. Deliberately does not spawn
+     * anything: the probe result is cached from {@link #prepare(Listener)} so
+     * opening the dialog can never freeze the UI thread.
+     */
     public String selfTest() {
         StringBuilder sb = new StringBuilder();
-        File p = new File(bin, "proot");
-        sb.append("proot=").append(p.exists() ? (p.length() + "B exec=" + p.canExecute()) : "MISSING");
+        sb.append("应用: ").append(app.getPackageName()).append('\n');
+        sb.append("UID: ").append(android.os.Process.myUid())
+                .append("（应用声明 ").append(app.getApplicationInfo().uid).append("）\n");
+        sb.append("数据目录: ").append(files.getAbsolutePath()).append('\n');
         try {
-            ProcessBuilder pb = new ProcessBuilder(p.getAbsolutePath(), "--version");
-            pb.redirectErrorStream(true);
-            pb.environment().put("LD_LIBRARY_PATH", bin.getAbsolutePath());
-            Process proc = pb.start();
-            BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()));
-            String line = br.readLine();
-            boolean done = proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
-            sb.append(" | ").append(line == null ? "(no output)" : line.trim());
-            sb.append(done ? (" rc=" + proc.exitValue()) : " TIMEOUT");
-        } catch (Exception e) {
-            sb.append(" | exec FAILED: ").append(e.getClass().getSimpleName() + " " + e.getMessage());
+            String c = files.getCanonicalPath();
+            if (!c.equals(files.getAbsolutePath())) sb.append("真实路径: ").append(c).append('\n');
+        } catch (IOException ignored) {
         }
-        sb.append(" | wtermd exec=").append(new File(bin, "wtermd").canExecute());
-        sb.append(" | rootfs/sh=").append(new File(rootfs, "bin/sh").exists());
-        sb.append(" | opencode=").append(new File(bin, "opencode").length() >> 20).append("MB");
+        String hint = envHint();
+        if (hint.length() > 0) sb.append("环境提示: ").append(hint).append('\n');
+        sb.append("可用空间: ").append(files.getUsableSpace() >> 20).append(" MB\n");
+        File p = new File(bin, "proot");
+        sb.append("proot: ").append(p.exists()
+                ? (p.length() + " B, exec=" + p.canExecute()) : "缺失").append('\n');
+        sb.append("wtermd: exec=").append(new File(bin, "wtermd").canExecute()).append('\n');
+        sb.append("rootfs: ").append(new File(rootfs, ".oc_installed").exists() ? "已安装" : "未安装")
+                .append(", sh=").append(new File(rootfs, "bin/sh").exists()).append('\n');
+        sb.append("引擎: ").append(new File(bin, "opencode").length() >> 20).append(" MB\n");
+        sb.append("当前阶段: ").append(stage).append('\n');
+        sb.append("启动探测: ").append(envReport);
+        return sb.toString();
+    }
+
+    private String buildEnvReport(String prootVersion) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("proot 可执行");
+        if (prootVersion != null && !prootVersion.isEmpty()) sb.append("（").append(prootVersion).append("）");
+        String hint = envHint();
+        if (hint.length() > 0) sb.append("；").append(hint);
+        return sb.toString();
+    }
+
+    /** Heuristics for "this app is running inside a virtualised sandbox". */
+    private String envHint() {
+        StringBuilder sb = new StringBuilder();
+        String path = files.getAbsolutePath();
+        String pkg = app.getPackageName();
+        if (!path.contains("/" + pkg + "/")) {
+            sb.append("数据目录不在本应用包名下；");
+        }
+        String lower = path.toLowerCase();
+        String[] marks = {"/virtual/", "/dual/", "/clone/", "/parallel/", "/sandbox/", "/multi/"};
+        for (String m : marks) {
+            if (lower.contains(m)) {
+                sb.append("路径疑似分身空间；");
+                break;
+            }
+        }
+        if (android.os.Process.myUid() != app.getApplicationInfo().uid) {
+            sb.append("UID 与应用声明不一致；");
+        }
         return sb.toString();
     }
 
@@ -326,7 +525,14 @@ public final class Container {
         env.put("HOME", home.getAbsolutePath());
         env.put("TMPDIR", tmp.getAbsolutePath());
 
-        proc = pb.start();
+        stage = "启动 wtermd";
+        proc = startBounded(pb, 15000);
+        if (proc == null) {
+            throw new IOException("启动 wtermd 超时：系统在 15 秒内没有完成进程创建。\n\n"
+                    + "常见于 VirtualPlay、双开助手、平行空间等虚拟化环境，"
+                    + "它们会阻塞应用私有目录中程序的执行。\n\n"
+                    + "请退出分身空间，把本应用安装到系统本体后重试。");
+        }
         stdin = proc.getOutputStream();
         running = true;
 

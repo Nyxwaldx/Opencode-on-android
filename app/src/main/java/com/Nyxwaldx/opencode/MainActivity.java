@@ -53,6 +53,8 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class MainActivity extends Activity {
 
@@ -76,7 +78,8 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<Session> sessions = new ArrayList<>();
-    private final Object prepareLock = new Object();
+    /** Serialises the one-time unpack across tabs; never waited on forever. */
+    private final ReentrantLock prepareLock = new ReentrantLock();
     private volatile Session active;
     private int nextTabId = 1;
     private volatile boolean updating;
@@ -146,6 +149,19 @@ public class MainActivity extends Activity {
         findViewById(R.id.btnMenu).setOnClickListener(v -> showMenu());
 
         web.loadUrl("file:///android_asset/web/index.html");
+
+        // If the page never finishes, nothing ever asks for a session and the
+        // overlay would sit on its initial text forever. Some virtualised
+        // environments ship no usable WebView at all.
+        ui.postDelayed(() -> {
+            if (pageReady || isFinishing()) return;
+            overlay.setVisibility(View.VISIBLE);
+            overlay.setText("终端界面没有加载出来（WebView 未就绪）。\n\n"
+                    + "部分虚拟化 / 分身环境会缺失或禁用系统 WebView，界面因此空白。\n"
+                    + "请安装或更新「Android System WebView」（或 Chrome），"
+                    + "或把本应用安装到系统本体后重试。\n\n点此查看诊断信息");
+            overlay.setOnClickListener(v -> showDiagnostics());
+        }, 12000);
     }
 
     private void setupWeb() {
@@ -192,6 +208,7 @@ public class MainActivity extends Activity {
         boolean flushScheduled;
         volatile boolean starting;
         volatile boolean exited;
+        volatile long lastStatusAt;
         int exitCode;
 
         Session(int id) {
@@ -392,7 +409,10 @@ public class MainActivity extends Activity {
         if (s.starting || s.container.isRunning()) return;
         s.starting = true;
         s.exited = false;
+        s.lastStatusAt = System.currentTimeMillis();
+        watchStart(s);
         new Thread(() -> {
+            boolean locked = false;
             try {
                 if (s == active) {
                     ui.post(() -> {
@@ -401,10 +421,23 @@ public class MainActivity extends Activity {
                     });
                 }
                 // Only the first tab pays the unpack cost; the rest reuse it.
-                synchronized (prepareLock) {
+                // A wedged prepare must not queue every later tab behind it.
+                try {
+                    locked = prepareLock.tryLock(90, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                if (!locked) {
+                    throw new IOException("另一个标签页卡在容器准备阶段，等待 90 秒仍未结束。\n\n"
+                            + "请关闭其他标签页，或重启本应用后重试。");
+                }
+                try {
                     if (!s.container.isPrepared()) {
                         s.container.prepare(listenerFor(s));
                     }
+                } finally {
+                    prepareLock.unlock();
+                    locked = false;
                 }
                 s.container.start(cols, rows, listenerFor(s));
                 s.starting = false;
@@ -424,14 +457,16 @@ public class MainActivity extends Activity {
                 s.exited = true;
                 s.exitCode = -1;
                 Log.e(TAG, "start failed", e);
+                final String detail = e.getMessage() == null ? e.toString() : e.getMessage();
                 ui.post(() -> {
                     buildTabBar();
                     if (s == active) {
+                        String head = detail.split("\n", 2)[0];
                         overlay.setVisibility(View.VISIBLE);
-                        overlay.setText("启动失败：" + e.getMessage() + "\n\n点此重试");
+                        overlay.setText("启动失败\n\n" + head + "\n\n点此查看详情 / 重试");
                         overlay.setOnClickListener(v -> {
                             overlay.setOnClickListener(null);
-                            restart(s);
+                            showStartFailure(detail, s);
                         });
                     }
                 });
@@ -439,10 +474,55 @@ public class MainActivity extends Activity {
         }, "oc-start-" + s.id).start();
     }
 
+    /**
+     * Surfaces a hint when a tab sits on "preparing" with zero progress.
+     * Unpacking genuinely takes a while, but every stage reports progress, so
+     * 30 s of silence means something below us is stuck.
+     */
+    private void watchStart(final Session s) {
+        final long begin = System.currentTimeMillis();
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!s.starting) return;
+                long idle = System.currentTimeMillis() - Math.max(s.lastStatusAt, begin);
+                if (idle < 30000) {
+                    ui.postDelayed(this, 5000);
+                    return;
+                }
+                if (s == active) {
+                    overlay.setVisibility(View.VISIBLE);
+                    overlay.setText("已经在「准备容器」停留超过 30 秒，没有任何进展。\n\n"
+                            + "可能是另一个标签页仍在准备，也可能是当前运行环境阻止了"
+                            + "本地进程启动（VirtualPlay、双开助手这类虚拟化环境最常见）。\n\n"
+                            + "点此查看诊断信息");
+                    overlay.setOnClickListener(v -> showDiagnostics());
+                }
+            }
+        }, 10000);
+    }
+
+    private void showStartFailure(String detail, final Session s) {
+        new AlertDialog.Builder(this)
+                .setTitle("启动失败")
+                .setMessage(detail)
+                .setPositiveButton("重试", (d, w) -> restart(s))
+                .setNeutralButton("复制", (d, w) -> copyText(detail))
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void copyText(String text) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("OpenCode", text));
+        toast("已复制到剪贴板");
+    }
+
     private Container.Listener listenerFor(final Session s) {
         return new Container.Listener() {
             @Override
             public void onStatus(String text, int percent) {
+                s.lastStatusAt = System.currentTimeMillis();
                 ui.post(() -> {
                     if (s != active) return;
                     overlay.setVisibility(View.VISIBLE);
@@ -1043,11 +1123,7 @@ public class MainActivity extends Activity {
                             confirmReset();
                             break;
                         case 11:
-                            new AlertDialog.Builder(MainActivity.this)
-                                    .setTitle("诊断信息")
-                                    .setMessage(container == null ? "容器未启动" : container.selfTest())
-                                    .setPositiveButton("好", null)
-                                    .show();
+                            showDiagnostics();
                             break;
                         case 12:
                             checkUpdate();
@@ -2418,6 +2494,29 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void showDiagnostics() {
+        final String report = "WebView: " + webViewInfo()
+                + "\n页面就绪: " + pageReady
+                + "\n\n" + (container == null ? "容器未初始化" : container.selfTest());
+        new AlertDialog.Builder(this)
+                .setTitle("诊断信息")
+                .setMessage(report)
+                .setPositiveButton("复制", (d, w) -> copyText(report))
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private String webViewInfo() {
+        if (Build.VERSION.SDK_INT < 26) return "未知（API " + Build.VERSION.SDK_INT + "）";
+        try {
+            android.content.pm.PackageInfo pi = WebView.getCurrentWebViewPackage();
+            if (pi == null) return "缺失";
+            return pi.packageName + " " + pi.versionName;
+        } catch (Throwable t) {
+            return "读取失败: " + t.getClass().getSimpleName();
+        }
+    }
+
     private void showHelp() {
         new AlertDialog.Builder(this)
                 .setTitle("快捷键说明")
@@ -2432,6 +2531,10 @@ public class MainActivity extends Activity {
                                 "长按任意宏按钮可修改它发送的内容（支持 \\x18 这类转义）。\n\n" +
                                 "后台：切走或锁屏后会话继续运行，通知栏可一键停止全部。\n" +
                                 "设置入口：菜单 → 📌 后台运行设置。\n\n" +
+                                "虚拟化/分身：本应用需要执行私有目录里的 proot、wtermd。\n" +
+                                "VirtualPlay、双开助手、平行空间这类环境常常禁止或阻塞该操作，\n" +
+                                "表现为一直停在「准备容器」。请装到系统本体；要虚拟机请用 VMOS。\n" +
+                                "遇到问题时：菜单 → 诊断信息 → 复制，把内容发出来。\n\n" +
                                 "首次使用请先执行：opencode auth login")
                 .setPositiveButton("好", null)
                 .show();
